@@ -1,0 +1,66 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/pcloud-core",
+    "crates/pcloud-cli",
+    "crates/pcloud-fuse",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Rust rebuild of the pCloud console client (pcloudcc)"
+
+[workspace.dependencies]
+pcloud-core = { path = "crates/pcloud-core" }
+aes = { version = "0.8", features = ["zeroize"] }
+hmac = "0.12"
+sha1 = "0.10"
+sha2 = "0.10"
+pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
+rsa = { version = "0.9", default-features = false, features = ["std", "pem", "u64_digit"] }
+rand = { version = "0.8", default-features = false, features = ["std", "std_rng", "getrandom"] }
+zeroize = { version = "1.8", features = ["derive"] }
+subtle = "2.6"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter", "std"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-native-certs = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+clap = { version = "4", features = ["derive"] }
+rpassword = "7"
+proptest = { version = "1", default-features = false, features = ["std"] }
+tempfile = "3"
+# pcloud-fuse: pure-Rust FUSE protocol over /dev/fuse + fusermount3
+# (no libfuse headers needed), signal handling, libc constants (no unsafe use).
+fuser = { version = "0.23", default-features = false }
+signal-hook = { version = "0.4", default-features = false, features = ["iterator"] }
+libc = "0.2"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[profile.release]
+# Keep integer overflow checks in release builds.
+overflow-checks = true
+panic = "unwind"
+
+# RSA-4096, PBKDF2 (20000 iterations) and AES are painfully slow unoptimised;
+# optimise just these dependencies in dev/test builds.
+[profile.dev.package.num-bigint-dig]
+opt-level = 3
+[profile.dev.package.rsa]
+opt-level = 3
+[profile.dev.package.sha2]
+opt-level = 3
+[profile.dev.package.sha1]
+opt-level = 3
+[profile.dev.package.aes]
+opt-level = 3
+[profile.dev.package.hmac]
+opt-level = 3
+[profile.dev.package.pbkdf2]
+opt-level = 3

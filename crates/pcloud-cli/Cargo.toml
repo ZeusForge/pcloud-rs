@@ -1,0 +1,27 @@
+[package]
+name = "pcloud-cli"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Headless pCloud client (pcloud-rs)"
+
+[[bin]]
+name = "pcloud-rs"
+path = "src/main.rs"
+
+[dependencies]
+pcloud-core.workspace = true
+clap.workspace = true
+rpassword.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true
