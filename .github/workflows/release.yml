@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag to build and publish (for example v0.2.0)'
+        description: 'Release tag to build and publish (for example v0.3.0)'
         required: true
-        default: 'v0.2.0'
+        default: 'v0.3.0'
 
 permissions:
   contents: write
@@ -86,10 +86,73 @@ jobs:
           (cd dist && 7z a -tzip "$name.zip" "$name" >/dev/null)
           ls -l dist
 
+      # Same script in both Windows jobs; only the env values differ.
+      - name: Build installer
+        shell: pwsh
+        env:
+          INSTALLER_ARCH: x64
+          INSTALLER_TARGET: x86_64-pc-windows-msvc
+          INSTALLER_BINARY: target\release\pcloud-rs.exe
+        run: |
+          function Find-Iscc {
+            $cmd = Get-Command iscc -ErrorAction SilentlyContinue
+            if ($cmd) { return $cmd.Source }
+            foreach ($p in 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe', 'C:\Program Files\Inno Setup 6\ISCC.exe') {
+              if (Test-Path -LiteralPath $p) { return $p }
+            }
+          }
+          $iscc = Find-Iscc
+          if (-not $iscc) {
+            choco install innosetup --no-progress -y
+            if ($LASTEXITCODE -notin 0, 1641, 3010) { throw "choco install innosetup failed with exit code $LASTEXITCODE" }
+            $iscc = Find-Iscc
+            if (-not $iscc) { $iscc = (Get-ChildItem 'C:\Program Files*\Inno Setup*\ISCC.exe' | Select-Object -First 1).FullName }
+          }
+          if (-not $iscc) { throw 'ISCC.exe (Inno Setup) not found' }
+          Write-Host "Using $iscc"
+          $name = "pcloud-rs-$env:TAG-$env:INSTALLER_TARGET-setup"
+          & $iscc "/DArch=$env:INSTALLER_ARCH" "/DVersion=$($env:TAG -replace '^v', '')" `
+            "/DBinaryPath=$PWD\$env:INSTALLER_BINARY" "/DOutputDir=$PWD\dist" `
+            "/DOutputBaseFilename=$name" packaging\windows\pcloud-rs.iss
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
+          if (-not (Test-Path -LiteralPath "dist\$name.exe")) { throw "dist\$name.exe was not created" }
+          Get-ChildItem dist
+
+      # Install for the current user without prompts, run the installed binary
+      # and check the user PATH entry; then uninstall and check both are gone.
+      - name: Test installer
+        shell: pwsh
+        run: |
+          $setup = "dist\pcloud-rs-$env:TAG-x86_64-pc-windows-msvc-setup.exe"
+          $log = Join-Path $PWD 'setup.log'
+          $p = Start-Process $setup -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/CURRENTUSER', "/LOG=$log" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { Get-Content $log; throw "Setup exited with $($p.ExitCode)" }
+          $dir = Join-Path $env:LOCALAPPDATA 'Programs\pcloud-rs'
+          foreach ($f in 'pcloud-rs.exe', 'README.md', 'LICENSE') {
+            if (-not (Test-Path -LiteralPath (Join-Path $dir $f))) { Get-Content $log; throw "$f was not installed into $dir" }
+          }
+          if (([Environment]::GetEnvironmentVariable('Path', 'User') -split ';') -notcontains $dir) { Get-Content $log; throw "$dir is not on the user PATH" }
+          & (Join-Path $dir 'pcloud-rs.exe') --version
+          if ($LASTEXITCODE -ne 0) { throw "pcloud-rs --version exited with $LASTEXITCODE" }
+          $p = Start-Process (Join-Path $dir 'unins000.exe') -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "Uninstall exited with $($p.ExitCode)" }
+          # The uninstaller finishes in a copy of itself; allow it some time.
+          $deadline = (Get-Date).AddSeconds(60)
+          do {
+            Start-Sleep -Seconds 1
+            $installed = Test-Path -LiteralPath (Join-Path $dir 'pcloud-rs.exe')
+            $onPath = ([Environment]::GetEnvironmentVariable('Path', 'User') -split ';') -contains $dir
+          } while (($installed -or $onPath) -and (Get-Date) -lt $deadline)
+          if ($installed) { throw 'pcloud-rs.exe is still there after uninstalling' }
+          if ($onPath) { throw "$dir is still on the user PATH after uninstalling" }
+          Write-Host 'Installer test passed'
+
       - uses: actions/upload-artifact@v4
         with:
           name: windows-x86_64-pc-windows-msvc
-          path: dist/*.zip
+          path: |
+            dist/*.zip
+            dist/*-setup.exe
           if-no-files-found: error
 
   windows-arm64:
@@ -118,10 +181,45 @@ jobs:
           (cd dist && 7z a -tzip "$name.zip" "$name" >/dev/null)
           ls -l dist
 
+      # Same script in both Windows jobs; only the env values differ. The ARM64
+      # installer cannot run on this x64 runner, so it is not test-installed.
+      - name: Build installer
+        shell: pwsh
+        env:
+          INSTALLER_ARCH: arm64
+          INSTALLER_TARGET: aarch64-pc-windows-msvc
+          INSTALLER_BINARY: target\aarch64-pc-windows-msvc\release\pcloud-rs.exe
+        run: |
+          function Find-Iscc {
+            $cmd = Get-Command iscc -ErrorAction SilentlyContinue
+            if ($cmd) { return $cmd.Source }
+            foreach ($p in 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe', 'C:\Program Files\Inno Setup 6\ISCC.exe') {
+              if (Test-Path -LiteralPath $p) { return $p }
+            }
+          }
+          $iscc = Find-Iscc
+          if (-not $iscc) {
+            choco install innosetup --no-progress -y
+            if ($LASTEXITCODE -notin 0, 1641, 3010) { throw "choco install innosetup failed with exit code $LASTEXITCODE" }
+            $iscc = Find-Iscc
+            if (-not $iscc) { $iscc = (Get-ChildItem 'C:\Program Files*\Inno Setup*\ISCC.exe' | Select-Object -First 1).FullName }
+          }
+          if (-not $iscc) { throw 'ISCC.exe (Inno Setup) not found' }
+          Write-Host "Using $iscc"
+          $name = "pcloud-rs-$env:TAG-$env:INSTALLER_TARGET-setup"
+          & $iscc "/DArch=$env:INSTALLER_ARCH" "/DVersion=$($env:TAG -replace '^v', '')" `
+            "/DBinaryPath=$PWD\$env:INSTALLER_BINARY" "/DOutputDir=$PWD\dist" `
+            "/DOutputBaseFilename=$name" packaging\windows\pcloud-rs.iss
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
+          if (-not (Test-Path -LiteralPath "dist\$name.exe")) { throw "dist\$name.exe was not created" }
+          Get-ChildItem dist
+
       - uses: actions/upload-artifact@v4
         with:
           name: windows-aarch64-pc-windows-msvc
-          path: dist/*.zip
+          path: |
+            dist/*.zip
+            dist/*-setup.exe
           if-no-files-found: error
 
   release:
@@ -141,9 +239,11 @@ jobs:
           test -f "pcloud-rs-${TAG}-x86_64-unknown-linux-gnu.tar.gz"
           test -f "pcloud-rs-${TAG}-x86_64-pc-windows-msvc.zip"
           test -f "pcloud-rs-${TAG}-aarch64-pc-windows-msvc.zip"
+          test -f "pcloud-rs-${TAG}-x86_64-pc-windows-msvc-setup.exe"
+          test -f "pcloud-rs-${TAG}-aarch64-pc-windows-msvc-setup.exe"
           # The Linux ARM64 archive is included when that build produced it.
-          sha256sum pcloud-rs-${TAG}-*.tar.gz pcloud-rs-${TAG}-*.zip > SHA256SUMS.txt
-          for f in pcloud-rs-${TAG}-*.tar.gz pcloud-rs-${TAG}-*.zip; do
+          sha256sum pcloud-rs-${TAG}-*.tar.gz pcloud-rs-${TAG}-*.zip pcloud-rs-${TAG}-*-setup.exe > SHA256SUMS.txt
+          for f in pcloud-rs-${TAG}-*.tar.gz pcloud-rs-${TAG}-*.zip pcloud-rs-${TAG}-*-setup.exe; do
             sha256sum "$f" > "$f.sha256"
           done
           ls -l

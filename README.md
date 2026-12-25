@@ -30,6 +30,7 @@ pcloud-rs is intended as a replacement for the legacy C++ console client
 - [Requirements](#requirements)
 - [Build and install](#build-and-install)
   - [Download prebuilt binaries](#download-prebuilt-binaries)
+  - [Install on Windows](#install-on-windows)
 - [Usage](#usage)
   - [Crypto Folder passphrase](#crypto-folder-passphrase)
 - [Tests](#tests)
@@ -284,18 +285,21 @@ How it behaves:
 ### Download prebuilt binaries
 
 Each [release](https://github.com/ZeusForge/pcloud-rs/releases/latest) has
-prebuilt archives, so you do not need Rust to install them:
+prebuilt archives and Windows installers, so you do not need Rust to install
+them:
 
-| Platform | Archive | Contents |
+| Platform | File | Contents |
 |---|---|---|
 | Linux x86\_64 | `pcloud-rs-<tag>-x86_64-unknown-linux-gnu.tar.gz` | `pcloud-rs`, `pcloud-rs-fuse`, `pcloud-rs.service`, `README.md`, `LICENSE` |
 | Linux ARM64 | `pcloud-rs-<tag>-aarch64-unknown-linux-gnu.tar.gz` | `pcloud-rs`, `pcloud-rs-fuse`, `pcloud-rs.service`, `README.md`, `LICENSE` |
+| Windows x86\_64 | `pcloud-rs-<tag>-x86_64-pc-windows-msvc-setup.exe` | Installer for `pcloud-rs.exe`, `README.md`, `LICENSE` |
+| Windows ARM64 | `pcloud-rs-<tag>-aarch64-pc-windows-msvc-setup.exe` | Installer for `pcloud-rs.exe`, `README.md`, `LICENSE` |
 | Windows x86\_64 | `pcloud-rs-<tag>-x86_64-pc-windows-msvc.zip` | `pcloud-rs.exe`, `README.md`, `LICENSE` |
 | Windows ARM64 | `pcloud-rs-<tag>-aarch64-pc-windows-msvc.zip` | `pcloud-rs.exe`, `README.md`, `LICENSE` |
 
-Every archive has a matching `.sha256` file, and `SHA256SUMS.txt` lists the
-SHA-256 of every archive in the release. The FUSE mount daemon
-`pcloud-rs-fuse` is Linux-only, so the Windows archive contains only the
+Every archive and installer has a matching `.sha256` file, and
+`SHA256SUMS.txt` lists the SHA-256 of all of them. The FUSE mount daemon
+`pcloud-rs-fuse` is Linux-only, so the Windows downloads contain only the
 command-line tool `pcloud-rs.exe`.
 
 **Linux.** Download the archive for your CPU (`uname -m` prints `x86_64` or
@@ -316,14 +320,56 @@ Make sure `~/.local/bin` is on your `PATH`. The included `pcloud-rs.service`
 is a systemd user unit template; see
 [Run as a systemd user service](#run-as-a-systemd-user-service).
 
-**Windows.** Download `pcloud-rs-<tag>-x86_64-pc-windows-msvc.zip` on x86\_64
-PCs, or `pcloud-rs-<tag>-aarch64-pc-windows-msvc.zip` on ARM64 PCs (for example
-Snapdragon devices), together with its `.sha256` file from the
+### Install on Windows
+
+Use the `x86_64` downloads on x86\_64 PCs and the `aarch64` ones on ARM64 PCs
+(for example Snapdragon devices). None of the three ways below needs
+administrator rights.
+
+**1. Installer.** Download
+`pcloud-rs-<tag>-x86_64-pc-windows-msvc-setup.exe` (or
+`pcloud-rs-<tag>-aarch64-pc-windows-msvc-setup.exe`) from the
+[latest release](https://github.com/ZeusForge/pcloud-rs/releases/latest) and
+double-click it. With *Install for me only* (the default) it installs into
+`%LOCALAPPDATA%\Programs\pcloud-rs` and adds that folder to your user `PATH`;
+*Install for all users* needs administrator rights and uses Program Files and
+the system `PATH` instead. Uninstall it in Settings > Apps, which also removes
+the `PATH` entry. For an unattended install, run it with `/VERYSILENT`.
+
+> Windows SmartScreen may show "Unknown publisher" because the installer is
+> not code-signed; choose **More info** > **Run anyway**.
+
+**2. PowerShell one-liner.** In PowerShell (Windows PowerShell 5.1 or
+PowerShell 7):
+
+```powershell
+irm https://raw.githubusercontent.com/ZeusForge/pcloud-rs/main/install.ps1 | iex
+```
+
+It picks the x86\_64 or ARM64 `.zip` of the latest release, verifies its
+SHA-256 against the release's `.sha256` file before extracting it, copies
+`pcloud-rs.exe` into `%LOCALAPPDATA%\Programs\pcloud-rs` and adds that folder
+to your user `PATH`. Run it again to update. To pick a version or folder with
+the one-liner, set `$env:PCLOUD_RS_VERSION` (for example to `v0.3.0`) or
+`$env:PCLOUD_RS_INSTALL_DIR` first. Or download the script and pass
+`-Version` and `-InstallDir`:
+
+```powershell
+irm https://raw.githubusercontent.com/ZeusForge/pcloud-rs/main/install.ps1 -OutFile install.ps1
+powershell -ExecutionPolicy Bypass -File .\install.ps1 -Version v0.3.0 -InstallDir D:\Tools\pcloud-rs
+```
+
+To uninstall, delete the folder and remove it from your user `Path`
+environment variable.
+
+**3. Portable .zip.** Download `pcloud-rs-<tag>-x86_64-pc-windows-msvc.zip`
+(or `pcloud-rs-<tag>-aarch64-pc-windows-msvc.zip`) together with its
+`.sha256` file from the
 [latest release](https://github.com/ZeusForge/pcloud-rs/releases/latest).
 In PowerShell:
 
 ```powershell
-# Replace <tag> with the release tag, for example v0.2.0, and use the
+# Replace <tag> with the release tag, for example v0.3.0, and use the
 # x86_64 or aarch64 archive that matches your PC.
 Get-FileHash .\pcloud-rs-<tag>-x86_64-pc-windows-msvc.zip -Algorithm SHA256
 Get-Content .\pcloud-rs-<tag>-x86_64-pc-windows-msvc.zip.sha256
@@ -332,10 +378,13 @@ Expand-Archive .\pcloud-rs-<tag>-x86_64-pc-windows-msvc.zip -DestinationPath .
 ```
 
 The two hashes should match. Put `pcloud-rs.exe` in a folder on your `PATH`
-if you want to run it by name. On Windows the state directory defaults to
-`%USERPROFILE%\.local\state\pcloudcc-rs` when `HOME` is not set, and the
-passphrase file defaults to `%USERPROFILE%\.pcloud_crypto_pass`. To keep the
-passphrase in Windows Credential Manager instead, see
+if you want to run it by name.
+
+After installing with the installer or the script, open a new terminal and run
+`pcloud-rs login` (see [Log in](#log-in)). On Windows the state directory
+defaults to `%USERPROFILE%\.local\state\pcloudcc-rs` when `HOME` is not set,
+and the passphrase file defaults to `%USERPROFILE%\.pcloud_crypto_pass`. To
+keep the passphrase in Windows Credential Manager instead, see
 [Crypto Folder passphrase](#crypto-folder-passphrase).
 
 ### Build from source
