@@ -1,0 +1,43 @@
+# pcloud-rs.service: systemd *user* unit TEMPLATE for the Rust pCloud FUSE drive.
+#
+# Nothing installs or enables this file automatically. To install it by hand:
+#   install -m 0755 target/release/pcloud-rs-fuse ~/.local/bin/
+#   install -m 0644 crates/pcloud-fuse/dist/pcloud-rs.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload && systemctl --user enable --now pcloud-rs.service
+#
+# %h is expanded by systemd to the user's home directory. Adjust the mount
+# point and passphrase file paths below if yours differ. If you are replacing
+# the legacy C client (pcloudcc), stop and disable its unit first so that only
+# one client owns the mount point.
+
+[Unit]
+Description=pCloud Rust FUSE drive (pcloud-rs-fuse) with Crypto auto-unlock
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+LimitCORE=0
+# Only one client may own the mountpoint. While the legacy C client's unit
+# is active, skip this start. A skip is not a failure, so Restart= does not
+# loop. The check runs before the fusermount3 line below could detach the C
+# client's mount.
+ExecCondition=/bin/sh -c '! /usr/bin/systemctl --user --quiet is-active pcloudcc.service'
+# If the process dies without unmounting (SIGKILL, crash), its dead mount
+# ("Transport endpoint is not connected") stays: fusermount3's auto_unmount
+# watcher does not remove it. The two fusermount3 lines detach it.
+ExecStartPre=-/usr/bin/fusermount3 -uz %h/pCloudDrive
+ExecStart=%h/.local/bin/pcloud-rs-fuse --crypto-pass-file %h/.pcloud_crypto_pass %h/pCloudDrive
+ExecStopPost=-/usr/bin/fusermount3 -uz %h/pCloudDrive
+Restart=on-failure
+RestartSec=5
+TimeoutStartSec=60
+# On SIGTERM pcloud-rs-fuse detaches the mount at once. It then waits up to
+# 20 s, but only for files still open for writing (closing one uploads it).
+# This bounds the whole stop.
+TimeoutStopSec=30
+StandardOutput=append:%h/.local/state/pcloud-rs-fuse.log
+StandardError=append:%h/.local/state/pcloud-rs-fuse.log
+
+[Install]
+WantedBy=default.target
