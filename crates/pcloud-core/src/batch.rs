@@ -131,9 +131,15 @@ impl Journal {
 
     /// Open for appending (created 0600 if missing).
     pub fn open(path: &Path) -> Result<Journal> {
-        use std::os::unix::fs::OpenOptionsExt;
         let mut j = Self::load(path)?;
-        let f = std::fs::OpenOptions::new().create(true).append(true).mode(0o600).open(path)?;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let f = opts.open(path)?;
         // a torn last line must not glue onto the next record
         if f.metadata()?.len() > 0 {
             let content = std::fs::read(path)?;

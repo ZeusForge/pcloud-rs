@@ -6,6 +6,7 @@ use crate::error::{Error, Result};
 use crate::secret::AuthToken;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
+#[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
@@ -20,7 +21,11 @@ impl StateDir {
         if let Some(x) = std::env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
             return Ok(PathBuf::from(x).join("pcloudcc-rs"));
         }
-        let home = std::env::var_os("HOME").ok_or_else(|| Error::State("HOME is not set".into()))?;
+        let home = std::env::var_os("HOME").filter(|v| !v.is_empty());
+        // Windows normally sets USERPROFILE rather than HOME.
+        #[cfg(windows)]
+        let home = home.or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()));
+        let home = home.ok_or_else(|| Error::State("HOME is not set".into()))?;
         Ok(PathBuf::from(home).join(".local/state/pcloudcc-rs"))
     }
 
@@ -38,6 +43,7 @@ impl StateDir {
 
     fn ensure(&self) -> Result<()> {
         fs::create_dir_all(&self.dir).map_err(|e| Error::State(format!("{}: {e}", self.dir.display())))?;
+        #[cfg(unix)]
         fs::set_permissions(&self.dir, fs::Permissions::from_mode(0o700))
             .map_err(|e| Error::State(format!("{}: {e}", self.dir.display())))?;
         Ok(())
@@ -60,10 +66,11 @@ impl StateDir {
         let tmp = self.dir.join(format!(".{name}.tmp"));
         let dst = self.dir.join(name);
         let _ = fs::remove_file(&tmp);
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        opts.mode(0o600);
+        let mut f = opts
             .open(&tmp)
             .map_err(|e| Error::State(format!("{}: {e}", tmp.display())))?;
         f.write_all(value.as_bytes())?;

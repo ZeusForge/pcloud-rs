@@ -6,6 +6,7 @@
 use crate::error::CryptoError;
 use std::fmt;
 use std::io::Read;
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use zeroize::Zeroizing;
@@ -64,12 +65,15 @@ const MAX_PASSFILE: u64 = 4096;
 /// Only one trailing `\n` (or `\r\n`) is stripped. Returns warnings (never
 /// containing secret material) for insecure permissions or a foreign owner.
 pub fn load_passphrase_file(path: &Path) -> Result<(Passphrase, Vec<String>), CryptoError> {
+    // Only the Unix permission and owner checks below add warnings.
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut warnings = Vec::new();
     let meta = std::fs::metadata(path)
         .map_err(|e| CryptoError::PassFile(format!("{}: {}", path.display(), e.kind())))?;
     if !meta.is_file() {
         return Err(CryptoError::PassFile(format!("{} is not a regular file", path.display())));
     }
+    #[cfg(unix)]
     if meta.mode() & 0o077 != 0 {
         warnings.push(format!(
             "passphrase file {} has mode {:o}; it should be 0600",
@@ -77,6 +81,7 @@ pub fn load_passphrase_file(path: &Path) -> Result<(Passphrase, Vec<String>), Cr
             meta.mode() & 0o7777
         ));
     }
+    #[cfg(unix)]
     if let Ok(me) = std::fs::metadata("/proc/self") {
         if me.uid() != meta.uid() {
             warnings.push(format!("passphrase file {} is not owned by the current user", path.display()));

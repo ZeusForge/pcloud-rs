@@ -75,11 +75,16 @@ fn passphrase_file_handling() {
     let (pp, warnings) = load_passphrase_file(&p).unwrap();
     assert_eq!(pp.expose(), b"abc");
     assert!(warnings.is_empty(), "{warnings:?}");
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
-    let (_, warnings) = load_passphrase_file(&p).unwrap();
-    assert!(!warnings.is_empty());
-    assert!(warnings.iter().all(|w| !w.contains("abc")));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let (_, warnings) = load_passphrase_file(&p).unwrap();
+        assert!(!warnings.is_empty());
+        assert!(warnings.iter().all(|w| !w.contains("abc")));
+    }
+    #[cfg(not(unix))]
+    let _ = warnings;
     assert!(passphrase_from_bytes(b"\n").is_err());
     assert!(passphrase_from_bytes(b"a\0b").is_err());
     assert_eq!(passphrase_from_bytes(b"two\nlines\n").unwrap().expose(), b"two\nlines");

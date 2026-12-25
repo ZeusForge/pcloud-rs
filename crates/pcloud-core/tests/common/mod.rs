@@ -1,5 +1,5 @@
 //! In-process fake binapi server for integration tests. It speaks the real
-//! wire format over a UnixStream pair, so the client's encoder/decoder,
+//! wire format over a loopback TCP pair, so the client's encoder/decoder,
 //! framing, pooling and retry code are all exercised.
 
 #![allow(dead_code)]
@@ -16,7 +16,7 @@ use sha1::{Digest, Sha1};
 use sha2::Sha256;
 use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Write};
-use std::os::unix::net::UnixStream;
+use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 
 pub const USERNAME: &str = "Test.User@Example.com";
@@ -907,7 +907,7 @@ impl FakeServer {
         Ok(id)
     }
 
-    fn serve(self: Arc<Self>, host: String, mut s: UnixStream) {
+    fn serve(self: Arc<Self>, host: String, mut s: TcpStream) {
         loop {
             let mut lb = [0u8; 2];
             if s.read_exact(&mut lb).is_err() {
@@ -963,7 +963,12 @@ pub struct FakeConnector(pub Arc<FakeServer>);
 
 impl Connector for FakeConnector {
     fn connect(&self, host: &str) -> pcloud_core::Result<Box<dyn Stream>> {
-        let (a, b) = UnixStream::pair()?;
+        // A loopback TCP pair works on every platform (UnixStream::pair does not exist on Windows).
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let a = TcpStream::connect(listener.local_addr()?)?;
+        let (b, _) = listener.accept()?;
+        a.set_nodelay(true)?;
+        b.set_nodelay(true)?;
         self.0.state.lock().unwrap().hosts.push(host.to_string());
         let srv = self.0.clone();
         let h = host.to_string();
@@ -974,9 +979,15 @@ impl Connector for FakeConnector {
 
 /// Write a 0600 passphrase file into `dir` and return its path.
 pub fn pass_file(dir: &std::path::Path, content: &str) -> std::path::PathBuf {
-    use std::os::unix::fs::OpenOptionsExt;
     let p = dir.join("crypto_pass");
-    let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&p).unwrap();
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(&p).unwrap();
     f.write_all(content.as_bytes()).unwrap();
     p
 }

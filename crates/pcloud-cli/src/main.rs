@@ -20,7 +20,11 @@ use zeroize::Zeroizing;
 
 /// `$HOME/<rel>`, or `<rel>` relative to the current directory if HOME is unset.
 fn home_path(rel: &str) -> PathBuf {
-    match std::env::var_os("HOME").filter(|h| !h.is_empty()) {
+    let home = std::env::var_os("HOME").filter(|h| !h.is_empty());
+    // Windows normally sets USERPROFILE rather than HOME.
+    #[cfg(windows)]
+    let home = home.or_else(|| std::env::var_os("USERPROFILE").filter(|h| !h.is_empty()));
+    match home {
         Some(home) => PathBuf::from(home).join(rel),
         None => PathBuf::from(rel),
     }

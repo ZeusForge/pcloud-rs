@@ -1,0 +1,124 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to build and publish (for example v0.1.0)'
+        required: true
+        default: 'v0.1.0'
+
+permissions:
+  contents: write
+
+env:
+  TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+
+jobs:
+  linux:
+    name: Linux (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      # fuser is used with default features disabled and speaks the FUSE
+      # protocol directly, so no libfuse development headers are needed.
+      # fuse3 provides fusermount3 for the optional mount test.
+      - name: Install FUSE runtime
+        run: sudo apt-get update && sudo apt-get install -y fuse3
+
+      - name: Test
+        run: cargo test --workspace --locked
+
+      - name: Build
+        run: cargo build --release --locked
+
+      - name: Package
+        run: |
+          name="pcloud-rs-${TAG}-${{ matrix.target }}"
+          mkdir -p "dist/$name"
+          cp target/release/pcloud-rs target/release/pcloud-rs-fuse "dist/$name/"
+          cp crates/pcloud-fuse/dist/pcloud-rs.service README.md LICENSE "dist/$name/"
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
+          (cd dist && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
+          ls -l dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-${{ matrix.target }}
+          path: |
+            dist/*.tar.gz
+            dist/*.sha256
+          if-no-files-found: error
+
+  windows:
+    name: Windows (x86_64-pc-windows-msvc)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      # The FUSE mount daemon (pcloud-rs-fuse) is Linux-only; build the CLI.
+      - name: Test
+        run: cargo test -p pcloud-core -p pcloud-cli --locked
+
+      - name: Build
+        run: cargo build --release --locked -p pcloud-cli
+
+      - name: Package
+        shell: bash
+        run: |
+          name="pcloud-rs-${TAG}-x86_64-pc-windows-msvc"
+          mkdir -p "dist/$name"
+          cp target/release/pcloud-rs.exe "dist/$name/"
+          cp README.md LICENSE "dist/$name/"
+          (cd dist && 7z a -tzip "$name.zip" "$name" >/dev/null && sha256sum "$name.zip" > "$name.zip.sha256")
+          ls -l dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x86_64-pc-windows-msvc
+          path: |
+            dist/*.zip
+            dist/*.sha256
+          if-no-files-found: error
+
+  release:
+    name: Publish release
+    needs: [linux, windows]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: assets
+          merge-multiple: true
+
+      - name: Check assets
+        run: |
+          ls -l assets
+          test "$(ls assets/*.tar.gz | wc -l)" -ge 1
+          test -f "assets/pcloud-rs-${TAG}-x86_64-pc-windows-msvc.zip"
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" assets/* --clobber --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$TAG" assets/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "$TAG" --generate-notes
+          fi

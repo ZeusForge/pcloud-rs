@@ -77,8 +77,11 @@ fn apply_journals_and_rerun_skips_completed() {
     let r = run_batch(&c, &plan, BatchOptions { apply: true, replace: false }, Some(&mut j)).unwrap();
     assert!(r.ok() && r.moved == 3, "{r:?}");
     assert_eq!(srv.write_commands(), vec!["renamefile"; 3]);
-    use std::os::unix::fs::PermissionsExt;
-    assert_eq!(std::fs::metadata(&jp).unwrap().permissions().mode() & 0o777, 0o600);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&jp).unwrap().permissions().mode() & 0o777, 0o600);
+    }
     let lines: Vec<serde_json::Value> =
         std::fs::read_to_string(&jp).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
     assert_eq!(lines.len(), 6);

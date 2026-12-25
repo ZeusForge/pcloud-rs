@@ -1,7 +1,8 @@
 # pcloud-rs
 
-A pure-Rust pCloud client for Linux: a command-line tool, `pcloud-rs`, and a
-FUSE daemon, `pcloud-rs-fuse`, that mounts your pCloud Drive. Both support
+A pure-Rust pCloud client: a command-line tool, `pcloud-rs`, for Linux and
+Windows, and a FUSE daemon, `pcloud-rs-fuse`, that mounts your pCloud Drive on
+Linux. Both support
 pCloud Crypto (the Crypto Folder) on the client side: file and folder names
 and file contents are decrypted and encrypted locally, and the passphrase
 never leaves your machine.
@@ -12,7 +13,8 @@ pcloud-rs is intended as a replacement for the legacy C++ console client
 - Every crate in the workspace is `#![forbid(unsafe_code)]`.
 - No libfuse and no OpenSSL: the FUSE protocol is spoken directly over
   `/dev/fuse` (mounting through `fusermount3`), and TLS is provided by rustls.
-- Linux only.
+- The command-line tool runs on Linux and Windows. The FUSE mount daemon
+  `pcloud-rs-fuse` is Linux-only.
 
 > **Unofficial.** pcloud-rs is a community project. It is not affiliated with
 > or endorsed by pCloud AG. See the [disclaimer](#disclaimer).
@@ -23,6 +25,7 @@ pcloud-rs is intended as a replacement for the legacy C++ console client
 - [Features](#features)
 - [Requirements](#requirements)
 - [Build and install](#build-and-install)
+  - [Download prebuilt binaries](#download-prebuilt-binaries)
 - [Usage](#usage)
 - [Tests](#tests)
 - [Security notes](#security-notes)
@@ -242,7 +245,8 @@ How it behaves:
 
 ## Requirements
 
-- Linux.
+- Linux, for both `pcloud-rs` and `pcloud-rs-fuse`. On Windows, only the
+  command-line tool `pcloud-rs` is supported; `pcloud-rs-fuse` is Linux-only.
 - Rust 1.88 or newer, for example installed with rustup.
 - A C compiler such as gcc or clang. It serves as the linker and builds
   `ring`, the cryptography backend of rustls.
@@ -255,6 +259,59 @@ How it behaves:
   No libfuse development files are needed.
 
 ## Build and install
+
+### Download prebuilt binaries
+
+Each [release](https://github.com/ZeusForge/pcloud-rs/releases/latest) has
+prebuilt archives, so you do not need Rust to install them:
+
+| Platform | Archive | Contents |
+|---|---|---|
+| Linux x86\_64 | `pcloud-rs-<tag>-x86_64-unknown-linux-gnu.tar.gz` | `pcloud-rs`, `pcloud-rs-fuse`, `pcloud-rs.service`, `README.md`, `LICENSE` |
+| Linux ARM64 | `pcloud-rs-<tag>-aarch64-unknown-linux-gnu.tar.gz` | `pcloud-rs`, `pcloud-rs-fuse`, `pcloud-rs.service`, `README.md`, `LICENSE` |
+| Windows x86\_64 | `pcloud-rs-<tag>-x86_64-pc-windows-msvc.zip` | `pcloud-rs.exe`, `README.md`, `LICENSE` |
+
+Every archive has a matching `.sha256` file. The FUSE mount daemon
+`pcloud-rs-fuse` is Linux-only, so the Windows archive contains only the
+command-line tool `pcloud-rs.exe`.
+
+**Linux.** Download the archive for your CPU (`uname -m` prints `x86_64` or
+`aarch64`) and its checksum from the
+[latest release](https://github.com/ZeusForge/pcloud-rs/releases/latest), then
+verify, extract and install:
+
+```sh
+# Replace <tag> and <target> with the names of the files you downloaded.
+sha256sum -c pcloud-rs-<tag>-<target>.tar.gz.sha256
+tar -xzf pcloud-rs-<tag>-<target>.tar.gz
+cd pcloud-rs-<tag>-<target>
+mkdir -p ~/.local/bin
+install -m 0755 pcloud-rs pcloud-rs-fuse ~/.local/bin/
+```
+
+Make sure `~/.local/bin` is on your `PATH`. The included `pcloud-rs.service`
+is a systemd user unit template; see
+[Run as a systemd user service](#run-as-a-systemd-user-service).
+
+**Windows.** Download `pcloud-rs-<tag>-x86_64-pc-windows-msvc.zip` and its
+`.sha256` file from the
+[latest release](https://github.com/ZeusForge/pcloud-rs/releases/latest).
+In PowerShell:
+
+```powershell
+# Replace <tag> with the release tag, for example v0.1.0.
+Get-FileHash .\pcloud-rs-<tag>-x86_64-pc-windows-msvc.zip -Algorithm SHA256
+Get-Content .\pcloud-rs-<tag>-x86_64-pc-windows-msvc.zip.sha256
+Expand-Archive .\pcloud-rs-<tag>-x86_64-pc-windows-msvc.zip -DestinationPath .
+.\pcloud-rs-<tag>-x86_64-pc-windows-msvc\pcloud-rs.exe --version
+```
+
+The two hashes should match. Put `pcloud-rs.exe` in a folder on your `PATH`
+if you want to run it by name. On Windows the state directory defaults to
+`%USERPROFILE%\.local\state\pcloudcc-rs` when `HOME` is not set, and the
+passphrase file defaults to `%USERPROFILE%\.pcloud_crypto_pass`.
+
+### Build from source
 
 The crates are not published on crates.io. From a checkout of this
 repository:
