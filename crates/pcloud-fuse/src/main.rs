@@ -2,9 +2,10 @@
 //! (pure-Rust protocol over /dev/fuse, mounted with fusermount3).
 //!
 //! Startup: refuse an already-mounted mount point, load the login token from
-//! the state directory, check the account, unlock the Crypto Folder from the
-//! passphrase file (unless `--no-crypto`), list the root, mount, then serve
-//! until SIGTERM/SIGINT or an external unmount.
+//! the state directory, check the account, unlock the Crypto Folder with the
+//! passphrase from `--crypto-pass-source` (unless `--no-crypto`; a prompt is
+//! shown only now, on the terminal), list the root, mount, then serve until
+//! SIGTERM/SIGINT or an external unmount.
 
 #![forbid(unsafe_code)]
 
@@ -12,6 +13,7 @@ use clap::Parser;
 use fuser::{Config, MountOption, SessionACL};
 use pcloud_core::api::ApiClient;
 use pcloud_core::ops::Client;
+use pcloud_core::passphrase::{PassSource, Resolver};
 use pcloud_core::state::StateDir;
 use pcloud_core::transport::TlsConnector;
 use pcloud_core::{CryptoError, Error};
@@ -31,6 +33,13 @@ fn home_path(rel: &str) -> PathBuf {
 /// FUSE request threads (slow uploads must not block other operations).
 const FUSE_THREADS: usize = 8;
 
+/// `--crypto-pass-source` values, with their descriptions in `--help`.
+fn pass_source_parser() -> impl clap::builder::TypedValueParser<Value = PassSource> {
+    use clap::builder::{PossibleValue, PossibleValuesParser, TypedValueParser as _};
+    PossibleValuesParser::new(PassSource::ALL.map(|s| PossibleValue::new(s.as_str()).help(s.help())))
+        .try_map(|s: String| s.parse::<PassSource>())
+}
+
 #[derive(Parser, Debug)]
 #[command(name = "pcloud-rs-fuse", version, about = "Mount pCloud Drive (with the Crypto Folder) via FUSE")]
 struct Cli {
@@ -40,8 +49,21 @@ struct Cli {
     /// State directory (default: $XDG_STATE_HOME/pcloudcc-rs or ~/.local/state/pcloudcc-rs).
     #[arg(long, value_name = "DIR")]
     state_dir: Option<PathBuf>,
-    /// Crypto Folder passphrase file (read once, at unlock time;
-    /// default: $HOME/.pcloud_crypto_pass).
+    /// Where the Crypto Folder passphrase comes from, read only when unlocking.
+    /// auto: systemd, then keyring, then file, then prompt.
+    ///
+    /// auto (the default) uses an explicit --crypto-pass-file; otherwise the first of:
+    ///   1. systemd: $CREDENTIALS_DIRECTORY/pcloud_crypto_pass, if it exists
+    ///   2. keyring: the OS keyring entry, if there is one (`pcloud-rs crypto keyring set`)
+    ///   3. file:    ~/.pcloud_crypto_pass, if it exists
+    ///   4. prompt:  "Crypto Passphrase: ", if stdin is a terminal (at startup only)
+    ///
+    /// `pcloud-rs crypto sources` shows which are available here.
+    #[arg(long, value_name = "SOURCE", default_value = "auto",
+          value_parser = pass_source_parser(), verbatim_doc_comment)]
+    crypto_pass_source: PassSource,
+    /// Plaintext passphrase file for --crypto-pass-source file or auto
+    /// (default: ~/.pcloud_crypto_pass); read only when unlocking.
     #[arg(long, value_name = "FILE")]
     crypto_pass_file: Option<PathBuf>,
     /// Do not unlock the Crypto Folder (everything inside it is EACCES).
@@ -111,6 +133,8 @@ fn main() -> ExitCode {
 }
 
 fn run(cli: &Cli) -> Result<u8, Fail> {
+    let pass = Resolver::new(cli.crypto_pass_source, cli.crypto_pass_file.clone());
+    pass.check_flags().map_err(|m| Fail(2, m))?;
     let requested = cli.mountpoint.clone().unwrap_or_else(|| home_path("pCloudDrive"));
     let mountpoint = mountinfo::check_mountpoint(&requested).map_err(|e| Fail(2, e.to_string()))?;
     let cache_bytes = usize::try_from(cli.cache_mb)
@@ -125,7 +149,7 @@ fn run(cli: &Cli) -> Result<u8, Fail> {
         None => state.api_server().map_err(fail(1))?,
     };
     let api = ApiClient::new(Box::new(TlsConnector::new().map_err(fail(1))?), host).with_rate_limit(cli.rate_limit);
-    let client = Arc::new(Client::new(api, token, cli.crypto_pass_file.clone().unwrap_or_else(|| home_path(".pcloud_crypto_pass"))));
+    let mut client = Client::with_passphrase(api, token, Box::new(pass.clone()));
 
     match client.quota() {
         Ok((quota, used)) => tracing::info!(quota_gib = quota >> 30, used_gib = used >> 30, "logged in"),
@@ -140,7 +164,7 @@ fn run(cli: &Cli) -> Result<u8, Fail> {
         tracing::info!("--no-crypto: the Crypto Folder stays locked");
     } else {
         match client.ensure_unlocked() {
-            Ok(_) => tracing::info!("Crypto Folder unlocked"),
+            Ok(_) => tracing::info!(source = pass.last_source().map(PassSource::as_str), "Crypto Folder unlocked"),
             Err(Error::Crypto(CryptoError::NotSetUp)) => {
                 tracing::info!("this account has no Crypto Folder");
                 unavailable = Some(true);
@@ -152,6 +176,11 @@ fn run(cli: &Cli) -> Result<u8, Fail> {
             }
         }
     }
+
+    // Later unlock attempts (retries after a temporary failure) run on FUSE
+    // threads for other processes' requests: never prompt there.
+    client.set_passphrase_source(Box::new(pass.without_prompt("pcloud-rs-fuse asks for it only at startup")));
+    let client = Arc::new(client);
 
     let mut cfg = FsConfig::new(state.path().join("spool"));
     cfg.read_only = cli.read_only;

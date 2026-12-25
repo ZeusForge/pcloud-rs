@@ -1,5 +1,7 @@
 //! pcloud-core: pCloud binapi protocol, TLS transport, authentication,
-//! Crypto Folder cryptography and high-level operations.
+//! Crypto Folder cryptography, the Crypto Folder passphrase sources
+//! ([`passphrase`]: prompt, OS keyring, systemd credential, file) and
+//! high-level operations.
 //!
 //! Every API command sent through [`api::ApiClient`] must be on an explicit
 //! allowlist: [`api::READ_ONLY_COMMANDS`] for reads, [`api::WRITE_COMMANDS`]
@@ -17,6 +19,7 @@ pub mod error;
 pub mod ids;
 pub mod meta;
 pub mod ops;
+pub mod passphrase;
 pub mod proto;
 pub mod secret;
 pub mod state;

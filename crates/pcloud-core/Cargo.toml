@@ -24,6 +24,23 @@ rustls.workspace = true
 rustls-native-certs.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+rpassword.workspace = true
+
+# OS keyring backends for the Crypto Folder passphrase (pure Rust, no C libraries).
+[target.'cfg(target_os = "linux")'.dependencies]
+# Secret Service over zbus (pure-Rust D-Bus, no libdbus).
+keyring = { workspace = true, features = ["async-secret-service", "async-io"] }
+# Not used directly: gives keyring's Secret Service backend a pure-Rust runtime
+# and crypto (see the workspace Cargo.toml).
+secret-service.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+# Windows Credential Manager.
+keyring = { workspace = true, features = ["windows-native"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# macOS Keychain.
+keyring = { workspace = true, features = ["apple-native"] }
 
 [dev-dependencies]
 proptest.workspace = true

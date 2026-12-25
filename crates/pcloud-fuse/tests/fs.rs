@@ -931,6 +931,11 @@ fn errno_mapping() {
     assert!(unlock_failure_is_permanent(&Error::Crypto(CryptoError::WrongPassphrase)));
     assert!(unlock_failure_is_permanent(&api(2000)));
     assert!(!unlock_failure_is_permanent(&Error::Io(std::io::Error::other("x"))));
+    // passphrase sources: a keyring that cannot be reached yet is retried,
+    // a missing or unusable source is not
+    assert!(!unlock_failure_is_permanent(&Error::Crypto(CryptoError::KeyringUnavailable("no session bus".into()))));
+    assert!(unlock_failure_is_permanent(&Error::Crypto(CryptoError::PassSource("no passphrase".into()))));
+    assert_eq!(errno_of(&Error::Crypto(CryptoError::KeyringUnavailable("x".into()))), Errno::EACCES);
 }
 
 // ---- concurrency --------------------------------------------------------

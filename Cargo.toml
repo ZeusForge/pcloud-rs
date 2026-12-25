@@ -7,7 +7,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 publish = false
 description = "Rust rebuild of the pCloud console client (pcloudcc)"
@@ -32,6 +32,15 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 clap = { version = "4", features = ["derive"] }
 rpassword = "7"
+# OS keyring for the Crypto Folder passphrase. Backends are chosen per target in
+# pcloud-core/Cargo.toml, all without native C libraries: the Secret Service
+# over zbus (pure-Rust D-Bus, no libdbus) on Linux, Credential Manager on
+# Windows, the Keychain on macOS. Never "sync-secret-service" (needs libdbus).
+keyring = { version = "3.6", default-features = false }
+# Linux only: selects the pure-Rust runtime and crypto of keyring's Secret
+# Service backend (secret-service 4 requires one). keyring's own "crypto-rust"
+# feature is avoided because it would add the libdbus backend to Cargo.lock.
+secret-service = { version = "4", default-features = false, features = ["rt-async-io-crypto-rust"] }
 proptest = { version = "1", default-features = false, features = ["std"] }
 tempfile = "3"
 # pcloud-fuse: pure-Rust FUSE protocol over /dev/fuse + fusermount3

@@ -19,7 +19,8 @@ use crate::error::{CryptoError, Error, Result};
 use crate::ids::{FileId, FolderId};
 use crate::meta::Entry;
 use crate::proto::{Request, Value};
-use crate::secret::{load_passphrase_file, AuthToken};
+use crate::passphrase::{PassFile, PassphraseSource};
+use crate::secret::AuthToken;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -31,7 +32,7 @@ pub const PLAIN_CHUNK: u64 = 4 << 20;
 pub struct Client {
     api: ApiClient,
     auth: AuthToken,
-    pass_file: PathBuf,
+    passphrase: Box<dyn PassphraseSource>,
     crypto: Mutex<Option<Arc<CryptoContext>>>,
 }
 
@@ -42,8 +43,19 @@ pub struct Listing {
 }
 
 impl Client {
+    /// A client that reads the Crypto Folder passphrase from `pass_file` when unlocking.
     pub fn new(api: ApiClient, auth: AuthToken, pass_file: PathBuf) -> Self {
-        Client { api, auth, pass_file, crypto: Mutex::new(None) }
+        Self::with_passphrase(api, auth, Box::new(PassFile(pass_file)))
+    }
+
+    /// A client that asks `source` for the Crypto Folder passphrase when unlocking.
+    pub fn with_passphrase(api: ApiClient, auth: AuthToken, source: Box<dyn PassphraseSource>) -> Self {
+        Client { api, auth, passphrase: source, crypto: Mutex::new(None) }
+    }
+
+    /// Replace the passphrase source; it is used from the next unlock on.
+    pub fn set_passphrase_source(&mut self, source: Box<dyn PassphraseSource>) {
+        self.passphrase = source;
     }
 
     pub fn api(&self) -> &ApiClient {
@@ -60,8 +72,8 @@ impl Client {
         self.crypto.lock().unwrap_or_else(|e| e.into_inner()).is_some()
     }
 
-    /// Unlock the Crypto Folder: download user keys (Q7: every unlock), load the
-    /// passphrase file *now*, derive, decrypt and check the key pair.
+    /// Unlock the Crypto Folder: download user keys (Q7: every unlock), get the
+    /// passphrase from its source *now*, derive, decrypt and check the key pair.
     pub fn ensure_unlocked(&self) -> Result<Arc<CryptoContext>> {
         let mut g = self.crypto.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(c) = g.as_ref() {
@@ -74,10 +86,7 @@ impl Client {
             code => return Err(Error::Api { code, message: v.opt_string("error").unwrap_or("").to_string() }),
         }
         let keys = parse_user_keys(v.raw("privatekey")?, v.raw("publickey")?)?;
-        let (pass, warnings) = load_passphrase_file(&self.pass_file)?;
-        for w in warnings {
-            tracing::warn!("{w}");
-        }
+        let pass = self.passphrase.passphrase()?;
         let private = unlock(&keys, &pass)?;
         drop(pass);
         let ctx = Arc::new(CryptoContext::new(private));

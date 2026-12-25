@@ -312,9 +312,14 @@ fn error_kind(e: &Error) -> String {
 }
 
 /// Unlock failures that retrying cannot fix (wrong passphrase, key mismatch,
-/// unreadable passphrase file, crypto not set up, API refusal).
+/// unreadable passphrase file, missing passphrase source, crypto not set up,
+/// API refusal). Network errors and an OS keyring that cannot be reached yet
+/// (no D-Bus session, locked) are retried.
 pub fn unlock_failure_is_permanent(e: &Error) -> bool {
-    !matches!(e, Error::Io(_) | Error::Tls(_) | Error::Decode(_) | Error::Protocol(_))
+    !matches!(
+        e,
+        Error::Io(_) | Error::Tls(_) | Error::Decode(_) | Error::Protocol(_) | Error::Crypto(CryptoError::KeyringUnavailable(_))
+    )
 }
 
 /// Errors after which the server state is unknown (the request may have been executed).

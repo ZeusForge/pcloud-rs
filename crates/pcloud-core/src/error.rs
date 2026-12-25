@@ -1,5 +1,6 @@
 //! Error types. No variant ever carries secret material: API errors carry the
-//! server's numeric code and message only, crypto errors are fixed strings.
+//! server's numeric code and message only, crypto errors are fixed strings or
+//! name a path or passphrase source (never its contents).
 
 use crate::proto::DecodeError;
 
@@ -70,6 +71,14 @@ pub enum CryptoError {
     NotSetUp,
     #[error("passphrase file: {0}")]
     PassFile(String),
+    /// The selected passphrase source (prompt, keyring, systemd credential)
+    /// cannot provide the passphrase; the message says why and what to do.
+    #[error("{0}")]
+    PassSource(String),
+    /// The OS keyring could not be reached or used right now (no session bus,
+    /// no keyring service, locked, access denied); retrying later may work.
+    #[error("{0}")]
+    KeyringUnavailable(String),
     #[error("RSA operation failed")]
     Rsa,
 }

@@ -6,9 +6,34 @@
 #   systemctl --user daemon-reload && systemctl --user enable --now pcloud-rs.service
 #
 # %h is expanded by systemd to the user's home directory. Adjust the mount
-# point and passphrase file paths below if yours differ. If you are replacing
-# the legacy C client (pcloudcc), stop and disable its unit first so that only
-# one client owns the mount point.
+# point below if yours differs. If you are replacing the legacy C client
+# (pcloudcc), stop and disable its unit first so that only one client owns
+# the mount point.
+#
+# Crypto Folder passphrase: a service never prompts, so with the default
+# --crypto-pass-source auto it uses the first of
+#   1. systemd: the credential pcloud_crypto_pass (LoadCredentialEncrypted=, below)
+#   2. keyring: the OS keyring entry, stored once with `pcloud-rs crypto keyring set`
+#   3. file:    ~/.pcloud_crypto_pass (plaintext; only if you created it)
+# `pcloud-rs crypto sources` shows what is available and whether this machine
+# has a TPM2 that systemd-creds can seal to. Without any of them the drive is
+# mounted with the Crypto Folder locked.
+#
+# TPM2-sealed passphrase (recommended where `crypto sources` reports TPM2: yes).
+# For this *user* unit (systemd 256 or newer), encrypt a user-scoped credential:
+#   mkdir -p ~/.config/credstore.encrypted
+#   systemd-ask-password -n 'Crypto Passphrase:' | systemd-creds encrypt --user \
+#       --with-key=tpm2 --name=pcloud_crypto_pass - ~/.config/credstore.encrypted/pcloud_crypto_pass
+# then uncomment the LoadCredentialEncrypted=pcloud_crypto_pass line below (the
+# user manager finds it in ~/.config/credstore.encrypted/).
+# For a *system* unit instead (with User= set to you), encrypt it as root:
+#   sudo install -d -m 0700 /etc/credstore.encrypted
+#   sudo sh -c "systemd-ask-password -n 'Crypto Passphrase:' | systemd-creds encrypt \
+#       --with-key=tpm2 --name=pcloud_crypto_pass - /etc/credstore.encrypted/pcloud_crypto_pass"
+# and use: LoadCredentialEncrypted=pcloud_crypto_pass:/etc/credstore.encrypted/pcloud_crypto_pass
+# --with-key=host+tpm2 also binds it to this installation; --with-key=host
+# works without a TPM2 (weaker: the key is a file on the disk). systemd passes
+# the decrypted passphrase to the service only, in $CREDENTIALS_DIRECTORY.
 
 [Unit]
 Description=pCloud Rust FUSE drive (pcloud-rs-fuse) with Crypto auto-unlock
@@ -27,7 +52,9 @@ ExecCondition=/bin/sh -c '! /usr/bin/systemctl --user --quiet is-active pcloudcc
 # ("Transport endpoint is not connected") stays: fusermount3's auto_unmount
 # watcher does not remove it. The two fusermount3 lines detach it.
 ExecStartPre=-/usr/bin/fusermount3 -uz %h/pCloudDrive
-ExecStart=%h/.local/bin/pcloud-rs-fuse --crypto-pass-file %h/.pcloud_crypto_pass %h/pCloudDrive
+# Optional: the TPM2-sealed passphrase (see the top of this file).
+#LoadCredentialEncrypted=pcloud_crypto_pass
+ExecStart=%h/.local/bin/pcloud-rs-fuse --crypto-pass-source auto %h/pCloudDrive
 ExecStopPost=-/usr/bin/fusermount3 -uz %h/pCloudDrive
 Restart=on-failure
 RestartSec=5

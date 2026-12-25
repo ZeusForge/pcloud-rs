@@ -1,5 +1,7 @@
 //! pcloud-rs: headless pCloud client (reads, mkdir, mv, put, batch-mv,
-//! verify; deletes only with `--allow-delete --yes`).
+//! verify; deletes only with `--allow-delete --yes`), with a choice of Crypto
+//! Folder passphrase sources (`--crypto-pass-source`, `crypto sources`,
+//! `crypto keyring`).
 
 #![forbid(unsafe_code)]
 
@@ -9,25 +11,28 @@ use pcloud_core::auth::{self, Identity, LoginOutcome};
 use pcloud_core::batch::{self, BatchOptions, Journal, Outcome};
 use pcloud_core::meta::Entry;
 use pcloud_core::ops::Client;
+use pcloud_core::passphrase::keyring::{KeyringError, OsKeyring, SecretStore, SERVICE, USER};
+use pcloud_core::passphrase::{self, PassSource, Resolver, SourcesReport, Terminal};
 use pcloud_core::secret::{Password, SecretString};
 use pcloud_core::state::StateDir;
 use pcloud_core::transport::TlsConnector;
-use pcloud_core::{Error, Result};
+use pcloud_core::{CryptoError, Error, Result};
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use zeroize::Zeroizing;
 
-/// `$HOME/<rel>`, or `<rel>` relative to the current directory if HOME is unset.
-fn home_path(rel: &str) -> PathBuf {
-    let home = std::env::var_os("HOME").filter(|h| !h.is_empty());
-    // Windows normally sets USERPROFILE rather than HOME.
-    #[cfg(windows)]
-    let home = home.or_else(|| std::env::var_os("USERPROFILE").filter(|h| !h.is_empty()));
-    match home {
-        Some(home) => PathBuf::from(home).join(rel),
-        None => PathBuf::from(rel),
-    }
+/// Interactive prompts (on stderr / the terminal).
+const EMAIL_PROMPT: &str = "pCloud Email: ";
+const PASSWORD_PROMPT: &str = "Password: ";
+const TFA_PROMPT: &str = "2FA: ";
+const RECOVERY_PROMPT: &str = "Recovery Code: ";
+
+/// `--crypto-pass-source` values, with their descriptions in `--help`.
+fn pass_source_parser() -> impl clap::builder::TypedValueParser<Value = PassSource> {
+    use clap::builder::{PossibleValue, PossibleValuesParser, TypedValueParser as _};
+    PossibleValuesParser::new(PassSource::ALL.map(|s| PossibleValue::new(s.as_str()).help(s.help())))
+        .try_map(|s: String| s.parse::<PassSource>())
 }
 
 #[derive(Parser, Debug)]
@@ -42,8 +47,21 @@ struct Cli {
     /// State directory (default: $XDG_STATE_HOME/pcloudcc-rs or ~/.local/state/pcloudcc-rs).
     #[arg(long, global = true, value_name = "DIR")]
     state_dir: Option<PathBuf>,
-    /// File holding the Crypto Folder passphrase; read only when unlocking
-    /// (default: $HOME/.pcloud_crypto_pass).
+    /// Where the Crypto Folder passphrase comes from, read only when unlocking.
+    /// auto: systemd, then keyring, then file, then prompt.
+    ///
+    /// auto (the default) uses an explicit --crypto-pass-file; otherwise the first of:
+    ///   1. systemd: $CREDENTIALS_DIRECTORY/pcloud_crypto_pass, if it exists
+    ///   2. keyring: the OS keyring entry, if there is one (`crypto keyring set`)
+    ///   3. file:    ~/.pcloud_crypto_pass, if it exists
+    ///   4. prompt:  "Crypto Passphrase: ", if stdin is a terminal
+    ///
+    /// `pcloud-rs crypto sources` shows which are available here.
+    #[arg(long, global = true, value_name = "SOURCE", default_value = "auto",
+          value_parser = pass_source_parser(), verbatim_doc_comment)]
+    crypto_pass_source: PassSource,
+    /// Plaintext passphrase file for --crypto-pass-source file or auto
+    /// (default: ~/.pcloud_crypto_pass); read only when unlocking.
     #[arg(long, global = true, value_name = "FILE")]
     crypto_pass_file: Option<PathBuf>,
     /// Maximum API requests per second (0 = unlimited).
@@ -60,6 +78,7 @@ struct Cli {
 enum Cmd {
     /// Log in interactively (password and 2FA code are read from the terminal, never argv/env).
     Login {
+        /// pCloud e-mail address (asked for if missing).
         #[arg(long)]
         username: Option<String>,
         /// Use a 2FA recovery code instead of an authenticator code.
@@ -173,8 +192,31 @@ enum Done {
 enum CryptoCmd {
     /// Show whether crypto is set up for the account.
     Status,
-    /// Unlock with the passphrase file and verify the key pair.
+    /// Unlock with the passphrase source and verify the key pair.
     Check,
+    /// Show the passphrase sources (prompt, keyring, systemd, file), which are
+    /// available here, and TPM2 support for systemd-creds. Never shows a passphrase.
+    Sources,
+    /// Store, check or remove the passphrase in the OS keyring.
+    Keyring {
+        #[command(subcommand)]
+        cmd: KeyringCmd,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum KeyringCmd {
+    /// Ask for the passphrase (twice) and store it in the OS keyring
+    /// (service "pcloud-rs", user "crypto-passphrase").
+    Set {
+        /// Ask only once.
+        #[arg(long)]
+        no_confirm: bool,
+    },
+    /// Show whether a passphrase is stored (never prints it).
+    Status,
+    /// Remove the stored passphrase.
+    Delete,
 }
 
 fn init_logging(verbose: u8) {
@@ -203,7 +245,7 @@ fn main() -> ExitCode {
     install_panic_hook();
     let cli = Cli::parse();
     init_logging(cli.verbose);
-    if let Err(msg) = check_delete_flags(&cli.cmd) {
+    if let Err(msg) = check_delete_flags(&cli.cmd).and_then(|()| resolver(&cli).check_flags()) {
         if cli.json {
             println!("{}", serde_json::json!({"error": msg}));
         } else {
@@ -237,6 +279,11 @@ fn main() -> ExitCode {
     }
 }
 
+/// The passphrase lookup selected on the command line.
+fn resolver(cli: &Cli) -> Resolver {
+    Resolver::new(cli.crypto_pass_source, cli.crypto_pass_file.clone())
+}
+
 /// Deletes need both flags; checked before anything else (no state, no network).
 fn check_delete_flags(cmd: &Cmd) -> std::result::Result<(), String> {
     match cmd {
@@ -261,11 +308,22 @@ fn api_client(cli: &Cli, state: &StateDir) -> Result<ApiClient> {
 }
 
 fn client(cli: &Cli, state: &StateDir) -> Result<Client> {
+    client_with(cli, state, &resolver(cli))
+}
+
+/// A logged-in client that gets the passphrase from `pass` when unlocking.
+fn client_with(cli: &Cli, state: &StateDir, pass: &Resolver) -> Result<Client> {
     let token = state.token()?.ok_or(Error::NotLoggedIn)?;
-    Ok(Client::new(api_client(cli, state)?, token, cli.crypto_pass_file.clone().unwrap_or_else(|| home_path(".pcloud_crypto_pass"))))
+    Ok(Client::with_passphrase(api_client(cli, state)?, token, Box::new(pass.clone())))
 }
 
 fn run(cli: &Cli) -> Result<Done> {
+    // Local passphrase commands: no login, no state directory.
+    match &cli.cmd {
+        Cmd::Crypto { cmd: CryptoCmd::Sources } => return crypto_sources(cli).map(|()| Done::Ok),
+        Cmd::Crypto { cmd: CryptoCmd::Keyring { cmd } } => return keyring(cli, cmd).map(|()| Done::Ok),
+        _ => {}
+    }
     let state = StateDir::open(cli.state_dir.clone())?;
     match &cli.cmd {
         Cmd::Mkdir { .. }
@@ -335,7 +393,8 @@ fn run_phase1(cli: &Cli, state: &StateDir) -> Result<()> {
         }
         Cmd::Get { remote, local, force } => get(cli, state, remote, local, *force),
         Cmd::Crypto { cmd } => {
-            let c = client(cli, state)?;
+            let pass = resolver(cli);
+            let c = client_with(cli, state, &pass)?;
             match cmd {
                 CryptoCmd::Status => {
                     let id = Identity::new(state.device_id()?);
@@ -352,13 +411,15 @@ fn run_phase1(cli: &Cli, state: &StateDir) -> Result<()> {
                 CryptoCmd::Check => {
                     c.ensure_unlocked()?;
                     c.lock();
+                    let source = pass.last_source().map(PassSource::as_str);
                     if cli.json {
-                        println!("{}", serde_json::json!({"unlock": "ok"}));
+                        println!("{}", serde_json::json!({"unlock": "ok", "source": source}));
                     } else {
-                        println!("Crypto Folder unlock: OK (key pair verified)");
+                        println!("Crypto Folder unlock: OK (key pair verified, passphrase from {})", source.unwrap_or("?"));
                     }
                     Ok(())
                 }
+                CryptoCmd::Sources | CryptoCmd::Keyring { .. } => Err(Error::Invalid("unexpected crypto command".into())),
             }
         }
         _ => Err(Error::Invalid("unknown read command".into())),
@@ -504,12 +565,12 @@ fn prompt_line(prompt: &str) -> Result<String> {
 fn login(cli: &Cli, state: &StateDir, username: Option<String>, recovery: bool, trust: bool) -> Result<()> {
     let username = match username {
         Some(u) => u,
-        None => prompt_line("pCloud username (e-mail): ")?,
+        None => prompt_line(EMAIL_PROMPT)?,
     };
     if username.is_empty() {
-        return Err(Error::Invalid("empty username".into()));
+        return Err(Error::Invalid("empty e-mail address".into()));
     }
-    let pw = Zeroizing::new(rpassword::prompt_password("pCloud password (hidden): ")?);
+    let pw = Zeroizing::new(rpassword::prompt_password(PASSWORD_PROMPT)?);
     if pw.is_empty() {
         return Err(Error::Invalid("empty password".into()));
     }
@@ -519,22 +580,9 @@ fn login(cli: &Cli, state: &StateDir, username: Option<String>, recovery: bool, 
     let id = Identity::new(state.device_id()?);
     let session = match auth::login_password(&api, &id, &username, &password)? {
         LoginOutcome::Done(s) => s,
-        LoginOutcome::NeedTfa { token, has_devices, tfa_type } => {
-            match tfa_type {
-                1 => eprintln!("Two-factor authentication required: enter the code pCloud sent by SMS or notification."),
-                2 => eprintln!("Two-factor authentication required: enter the 6-digit code from your authenticator app."),
-                _ if has_devices => {
-                    eprintln!("Two-factor authentication required (check your authenticator app or trusted device).")
-                }
-                _ => eprintln!("Two-factor authentication required."),
-            }
+        LoginOutcome::NeedTfa { token, .. } => {
             // 2FA codes are short-lived and not a reusable secret, so show what is typed to avoid typos.
-            let code = if recovery {
-                eprintln!("Enter one of your 2FA recovery codes (typing is visible).");
-                Zeroizing::new(prompt_line("2FA recovery code: ")?)
-            } else {
-                Zeroizing::new(prompt_line("2FA code (6 digits, typing is visible): ")?)
-            };
+            let code = Zeroizing::new(prompt_line(if recovery { RECOVERY_PROMPT } else { TFA_PROMPT })?);
             let code = SecretString::new(code.trim().to_string());
             if code.expose().is_empty() {
                 return Err(Error::Invalid("empty 2FA code".into()));
@@ -585,6 +633,99 @@ fn status(cli: &Cli, state: &StateDir) -> Result<()> {
         }
         println!("Crypto set up: {}", s.crypto_setup);
         println!("API host: {}", api.host());
+    }
+    Ok(())
+}
+
+/// `crypto sources`: what each passphrase source offers here, and TPM2 support.
+fn crypto_sources(cli: &Cli) -> Result<()> {
+    let r = resolver(cli).report();
+    if cli.json {
+        return print_json(&r);
+    }
+    print_sources(&r);
+    Ok(())
+}
+
+fn print_sources(r: &SourcesReport) {
+    println!("Crypto Folder passphrase sources (--crypto-pass-source {}):", r.selected);
+    for s in &r.sources {
+        let mut lines = s.location.iter().map(String::as_str).chain([s.detail.as_str()]);
+        println!("  {:<8} {:<12} {}", s.source.as_str(), s.state, lines.next().unwrap_or(""));
+        for l in lines {
+            println!("  {:<8} {:<12} {l}", "", "");
+        }
+    }
+    let order: Vec<&str> = r.auto_order.iter().map(|s| s.as_str()).collect();
+    println!();
+    println!("auto order: {}", order.join(" > "));
+    println!("would use:  {}", r.would_use.map_or("nothing (no source is available here)", PassSource::as_str));
+    let t = &r.tpm2;
+    println!();
+    println!("TPM2 for systemd-creds: {}", t.status);
+    for d in &t.devices {
+        println!("  {:<14} {}", d.path, if d.present { "present" } else { "missing" });
+    }
+    if t.linux {
+        println!("  {:<14} {}", "systemd-creds", t.systemd_creds.as_deref().unwrap_or("not found"));
+    }
+    if let Some(h) = &t.has_tpm2 {
+        let parts: Vec<String> =
+            h.components.iter().filter(|c| !c.sub).map(|c| format!("{}{}", if c.ok { '+' } else { '-' }, c.name)).collect();
+        println!("  {:<14} {} ({}: {})", "has-tpm2", h.result, h.command, parts.join(" "));
+    }
+    for d in &t.details {
+        println!("  - {d}");
+    }
+    println!("  {}", t.summary);
+}
+
+fn keyring_error(e: KeyringError) -> Error {
+    match e {
+        KeyringError::Unavailable(m) => Error::Crypto(CryptoError::KeyringUnavailable(m)),
+        other => Error::Crypto(CryptoError::PassSource(other.to_string())),
+    }
+}
+
+/// `crypto keyring set|status|delete`. The passphrase is never printed.
+fn keyring(cli: &Cli, cmd: &KeyringCmd) -> Result<()> {
+    let store = OsKeyring::new();
+    let backend = store.backend();
+    let entry = format!("{backend} (service {SERVICE:?}, user {USER:?})");
+    match cmd {
+        KeyringCmd::Set { no_confirm } => {
+            // Asks first: without a terminal this fails before the keyring is touched.
+            let pass = passphrase::ask_new_passphrase(&Terminal, !no_confirm)?;
+            store.set(&pass).map_err(keyring_error)?;
+            drop(pass);
+            if cli.json {
+                println!("{}", serde_json::json!({"stored": true, "backend": backend, "service": SERVICE, "user": USER}));
+            } else {
+                println!("Crypto Passphrase stored in {entry}.");
+                eprintln!("Check it with: pcloud-rs --crypto-pass-source keyring crypto check");
+            }
+        }
+        KeyringCmd::Status => {
+            // The value is dropped (and zeroized) right away.
+            let stored = store.get().map_err(keyring_error)?.is_some();
+            if cli.json {
+                println!("{}", serde_json::json!({"stored": stored, "backend": backend, "service": SERVICE, "user": USER}));
+            } else if stored {
+                println!("Crypto Passphrase: stored in {entry}");
+            } else {
+                println!("Crypto Passphrase: not stored in {entry}; store it with `pcloud-rs crypto keyring set`");
+            }
+        }
+        KeyringCmd::Delete => {
+            let deleted = store.delete().map_err(keyring_error)?;
+            if cli.json {
+                println!("{}", serde_json::json!({"deleted": deleted, "backend": backend, "service": SERVICE, "user": USER}));
+            } else if deleted {
+                println!("Crypto Passphrase removed from {entry}.");
+            } else {
+                println!("No Crypto Passphrase was stored in {entry}.");
+            }
+        }
     }
     Ok(())
 }
@@ -656,3 +797,37 @@ fn get(cli: &Cli, state: &StateDir, remote: &str, local: &str, force: bool) -> R
 }
 
 use sha2::Digest as _;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    #[test]
+    fn prompts_are_exact() {
+        assert_eq!(EMAIL_PROMPT, "pCloud Email: ");
+        assert_eq!(PASSWORD_PROMPT, "Password: ");
+        assert_eq!(TFA_PROMPT, "2FA: ");
+        assert_eq!(RECOVERY_PROMPT, "Recovery Code: ");
+        assert_eq!(passphrase::PROMPT, "Crypto Passphrase: ");
+        assert_eq!(passphrase::CONFIRM_PROMPT, "Confirm Crypto Passphrase: ");
+    }
+
+    #[test]
+    fn cli_definition_is_valid() {
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn crypto_pass_source_values() {
+        let parse = |args: &[&str]| Cli::try_parse_from(["pcloud-rs"].iter().chain(args)).map(|c| c.crypto_pass_source);
+        assert_eq!(parse(&["status"]).unwrap(), PassSource::Auto);
+        for s in PassSource::ALL {
+            assert_eq!(parse(&["--crypto-pass-source", s.as_str(), "status"]).unwrap(), s);
+            // global: also after the subcommand
+            assert_eq!(parse(&["crypto", "check", "--crypto-pass-source", s.as_str()]).unwrap(), s);
+        }
+        assert!(parse(&["--crypto-pass-source", "Keyring", "status"]).is_err());
+        assert!(parse(&["--crypto-pass-source", "tpm2", "status"]).is_err());
+    }
+}

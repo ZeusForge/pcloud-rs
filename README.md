@@ -11,8 +11,12 @@ pcloud-rs is intended as a replacement for the legacy C++ console client
 `pcloudcc`.
 
 - Every crate in the workspace is `#![forbid(unsafe_code)]`.
-- No libfuse and no OpenSSL: the FUSE protocol is spoken directly over
-  `/dev/fuse` (mounting through `fusermount3`), and TLS is provided by rustls.
+- No libfuse, no OpenSSL and no libdbus: the FUSE protocol is spoken directly
+  over `/dev/fuse` (mounting through `fusermount3`), TLS is provided by
+  rustls, and the OS keyring is reached through pure-Rust backends.
+- The Crypto Folder passphrase can be typed at a prompt, kept in the OS
+  keyring, sealed with a TPM2 as a systemd credential, or read from a file;
+  `pcloud-rs crypto sources` shows what this machine supports.
 - The command-line tool runs on Linux and Windows. The FUSE mount daemon
   `pcloud-rs-fuse` is Linux-only.
 
@@ -27,6 +31,7 @@ pcloud-rs is intended as a replacement for the legacy C++ console client
 - [Build and install](#build-and-install)
   - [Download prebuilt binaries](#download-prebuilt-binaries)
 - [Usage](#usage)
+  - [Crypto Folder passphrase](#crypto-folder-passphrase)
 - [Tests](#tests)
 - [Security notes](#security-notes)
 - [Disclaimer](#disclaimer)
@@ -52,8 +57,9 @@ pCloud's C implementation (see [Tests](#tests)).
   pCloud sends you), or a recovery code with `--recovery-code`.
   `--trust-device` asks pCloud to trust this device for 2FA.
 - The password and 2FA codes are read from the terminal only, never from
-  command-line arguments or environment variables. The password prompt is
-  hidden; 2FA codes are short-lived and are echoed to avoid typos.
+  command-line arguments or environment variables. The prompts are
+  `pCloud Email: `, `Password: ` (hidden) and `2FA: ` (or `Recovery Code: `);
+  2FA codes are short-lived and are echoed to avoid typos.
 - Only the resulting login token is stored, in the state directory (directory
   mode 0700, files 0600, atomic writes), together with a random device id and
   the API host to use. Accounts in another region are redirected to their API
@@ -72,7 +78,11 @@ pCloud's C implementation (see [Tests](#tests)).
 | `hash PATH` | Print the SHA-256 of a remote file's plaintext, in `sha256sum` format. |
 | `get REMOTE LOCAL [--force]` | Download a file (`-` writes it to stdout). Refuses to overwrite an existing local file without `--force`, and refuses to write into `~/pCloudDrive` or another pCloud FUSE mount. |
 | `crypto status` | Show whether Crypto is set up and subscribed for the account. |
-| `crypto check` | Unlock the Crypto Folder with the passphrase file, verify the key pair, and lock it again. |
+| `crypto check` | Unlock the Crypto Folder with the passphrase from `--crypto-pass-source`, verify the key pair, lock it again, and show which source was used. |
+| `crypto sources` | Show the four passphrase sources, which of them are available here, which one `auto` would use, and whether a TPM2 can seal the passphrase for systemd. Never shows a passphrase. |
+| `crypto keyring set [--no-confirm]` | Ask for the passphrase (`Crypto Passphrase: `, then `Confirm Crypto Passphrase: ` unless `--no-confirm`) and store it in the OS keyring. |
+| `crypto keyring status` | Show whether the OS keyring holds a passphrase (never prints it). |
+| `crypto keyring delete` | Remove the passphrase from the OS keyring. |
 | `mkdir PATH [-p]` | Create a folder. `-p` creates missing parents and accepts an existing folder. Inside the Crypto Folder every new folder gets a fresh key and an encrypted name. |
 | `mv SRC DST [--replace]` | Move or rename a file or folder. `DST` is the new path, or an existing folder (or a path ending in `/`) to move into. Never crosses the Crypto Folder boundary. `--replace` allows replacing an existing destination file, never a folder. |
 | `put LOCAL REMOTE [--force]` | Upload a local file, encrypted when the destination is inside the Crypto Folder, keeping its modification time. `REMOTE` may be an existing folder or end in `/`. Refuses to overwrite an existing remote file without `--force`. |
@@ -91,7 +101,8 @@ Global options, accepted before or after the command:
 | `--json` | Machine-readable JSON output on stdout; errors are printed as `{"error": "..."}`. |
 | `-v`, `-vv` | Log at info or debug level to stderr. `RUST_LOG` overrides the filter. Secrets are never logged. |
 | `--state-dir DIR` | State directory (default `$XDG_STATE_HOME/pcloudcc-rs`, or `~/.local/state/pcloudcc-rs`). |
-| `--crypto-pass-file FILE` | Crypto Folder passphrase file (default `$HOME/.pcloud_crypto_pass`), read only when unlocking. |
+| `--crypto-pass-source SOURCE` | Where the Crypto Folder passphrase comes from: `auto` (default), `prompt`, `keyring`, `systemd` or `file`. See [Crypto Folder passphrase](#crypto-folder-passphrase). |
+| `--crypto-pass-file FILE` | Plaintext passphrase file for `--crypto-pass-source file` or `auto` (default `~/.pcloud_crypto_pass`), read only when unlocking. |
 | `--rate-limit N` | Maximum API requests per second (default 20, `0` = unlimited). |
 | `--host HOST` | Use this binapi host instead of the saved or default one. |
 
@@ -134,9 +145,10 @@ SIGTERM, SIGINT, SIGHUP or SIGQUIT, or is unmounted.
 |---|---|---|
 | `MOUNTPOINT` | `$HOME/pCloudDrive` | An existing directory that is not already mounted. |
 | `--read-only` | off | Mount read-only. |
-| `--no-crypto` | off | Leave the Crypto Folder locked: the passphrase file is not read, and everything inside the Crypto Folder returns `EACCES`. |
+| `--no-crypto` | off | Leave the Crypto Folder locked: no passphrase is looked up, and everything inside the Crypto Folder returns `EACCES`. |
 | `--cache-mb MIB` | `64` | Size of the in-memory read cache; `0` disables the cache and readahead. |
-| `--crypto-pass-file FILE` | `$HOME/.pcloud_crypto_pass` | Crypto Folder passphrase file, read when unlocking. |
+| `--crypto-pass-source SOURCE` | `auto` | Where the Crypto Folder passphrase comes from, as for `pcloud-rs`. The prompt is shown only at startup, when stdin is a terminal. |
+| `--crypto-pass-file FILE` | `~/.pcloud_crypto_pass` | Plaintext passphrase file for `--crypto-pass-source file` or `auto`. |
 | `--state-dir DIR` | as for `pcloud-rs` | State directory with the saved login. |
 | `--rate-limit N` | `50` | Maximum API requests per second (`0` = unlimited). |
 | `--host HOST` | saved host | Override the binapi host. |
@@ -147,9 +159,10 @@ How it behaves:
 - **Startup.** It refuses a mount point that is missing, is not a directory,
   is already mounted (for example by `pcloudcc`) or is a stale FUSE mount. It
   then loads the saved login (run `pcloud-rs login` first), checks the
-  account, unlocks the Crypto Folder unless `--no-crypto` is given, and mounts
-  with `nosuid`, `nodev`, `auto_unmount` and the file system name `pCloud.fs`.
-  Only the user who mounted the drive can access it.
+  account, unlocks the Crypto Folder unless `--no-crypto` is given (asking
+  `Crypto Passphrase: ` on the terminal if that is the source it uses), and
+  mounts with `nosuid`, `nodev`, `auto_unmount` and the file system name
+  `pCloud.fs`. Only the user who mounted the drive can access it.
 - **Live view, no local database.** Listings and attributes are cached in
   memory for 5 seconds, so changes made elsewhere show up shortly. File
   contents are fetched on demand.
@@ -176,12 +189,13 @@ How it behaves:
   cannot be renamed or removed, and nothing can be moved into or out of a
   backup folder (`EPERM` or `EACCES`). Removing a non-empty folder fails with
   `ENOTEMPTY`, and data that fails its integrity check returns `EIO`.
-- **Locked Crypto Folder.** If unlocking fails at startup (for example a
-  missing passphrase file or a wrong passphrase), the drive is still mounted,
-  with the Crypto Folder locked: everything inside it returns `EACCES`. After
-  a temporary failure such as a network error, unlocking is retried on access
-  at most every 30 seconds; after a permanent one, fix the cause and restart
-  the daemon.
+- **Locked Crypto Folder.** If unlocking fails at startup (for example no
+  passphrase source, or a wrong passphrase), the drive is still mounted, with
+  the Crypto Folder locked: everything inside it returns `EACCES`. After a
+  temporary failure such as a network error or an OS keyring that cannot be
+  reached yet, unlocking is retried on access at most every 30 seconds
+  (without prompting); after a permanent one, fix the cause and restart the
+  daemon.
 - **Stopping.** On a signal the mount is detached at once. The daemon then
   waits up to 20 seconds, but only for files that are still open for writing
   (closing them uploads them); a second signal ends the wait. Changes are
@@ -249,7 +263,8 @@ How it behaves:
   command-line tool `pcloud-rs` is supported; `pcloud-rs-fuse` is Linux-only.
 - Rust 1.88 or newer, for example installed with rustup.
 - A C compiler such as gcc or clang. It serves as the linker and builds
-  `ring`, the cryptography backend of rustls.
+  `ring`, the cryptography backend of rustls. No D-Bus, Secret Service or
+  OpenSSL development packages are needed.
 - The system's CA certificates (for example the `ca-certificates` package):
   pCloud's TLS certificate is verified against the system trust store.
 - For `pcloud-rs-fuse`: FUSE 3, that is `/dev/fuse` and `fusermount3`
@@ -257,6 +272,12 @@ How it behaves:
   named `fuse3`). The daemon mounts with `auto_unmount` but without
   `allow_other`, which older helpers do not support for users other than root.
   No libfuse development files are needed.
+- Optional, for the passphrase sources: a Secret Service provider (GNOME
+  Keyring, KWallet or KeePassXC) in your desktop session for
+  `--crypto-pass-source keyring` on Linux (Windows uses Credential Manager);
+  `systemd-creds` (systemd 250 or newer), a TPM 2.0 and the tpm2-tss
+  libraries for a TPM2-sealed systemd credential. `pcloud-rs crypto sources`
+  checks all of this.
 
 ## Build and install
 
@@ -302,7 +323,7 @@ Snapdragon devices), together with its `.sha256` file from the
 In PowerShell:
 
 ```powershell
-# Replace <tag> with the release tag, for example v0.1.0, and use the
+# Replace <tag> with the release tag, for example v0.2.0, and use the
 # x86_64 or aarch64 archive that matches your PC.
 Get-FileHash .\pcloud-rs-<tag>-x86_64-pc-windows-msvc.zip -Algorithm SHA256
 Get-Content .\pcloud-rs-<tag>-x86_64-pc-windows-msvc.zip.sha256
@@ -313,7 +334,9 @@ Expand-Archive .\pcloud-rs-<tag>-x86_64-pc-windows-msvc.zip -DestinationPath .
 The two hashes should match. Put `pcloud-rs.exe` in a folder on your `PATH`
 if you want to run it by name. On Windows the state directory defaults to
 `%USERPROFILE%\.local\state\pcloudcc-rs` when `HOME` is not set, and the
-passphrase file defaults to `%USERPROFILE%\.pcloud_crypto_pass`.
+passphrase file defaults to `%USERPROFILE%\.pcloud_crypto_pass`. To keep the
+passphrase in Windows Credential Manager instead, see
+[Crypto Folder passphrase](#crypto-folder-passphrase).
 
 ### Build from source
 
@@ -351,6 +374,15 @@ pcloud-rs login
 You are asked for your e-mail address (unless you pass `--username`), your
 password (hidden) and, if two-factor authentication is enabled, the 2FA code:
 
+```text
+$ pcloud-rs login
+pCloud Email: you@example.com
+Password:
+2FA: 123456
+```
+
+With `--recovery-code` the last prompt is `Recovery Code: `.
+
 ```sh
 pcloud-rs login --username you@example.com --trust-device
 pcloud-rs login --recovery-code     # use a 2FA recovery code instead
@@ -371,26 +403,164 @@ pcloud-rs get /Documents/notes.txt - | less         # to stdout
 pcloud-rs --json ls /Documents
 ```
 
-### Unlock and check the Crypto Folder
+### Crypto Folder passphrase
 
-Put the Crypto Folder passphrase into a file that only you can read. The
-default location is `~/.pcloud_crypto_pass`. For example, in bash (the
-passphrase stays out of your shell history and the process list):
+The passphrase is needed only to unlock the Crypto Folder, so commands that
+don't touch the Crypto Folder never look it up. Choose where it comes from
+with `--crypto-pass-source` (for both `pcloud-rs` and `pcloud-rs-fuse`):
+
+| Source | Where the passphrase is | Trade-offs |
+|---|---|---|
+| `prompt` | Typed at `Crypto Passphrase: ` on the terminal, kept in RAM only | Nothing is stored anywhere. You type it every time (the daemon asks once, at startup), so it cannot start unattended. |
+| `keyring` | The OS keyring: Secret Service (GNOME Keyring, KWallet, KeePassXC) on Linux, Windows Credential Manager, macOS Keychain. Service `pcloud-rs`, user `crypto-passphrase` | Encrypted at rest by the keyring and unlocked with your login. While it is unlocked, programs running as you can read it. On Linux it needs a desktop session (D-Bus); headless servers usually have none. |
+| `systemd` | A systemd credential, `$CREDENTIALS_DIRECTORY/pcloud_crypto_pass`, sealed with `systemd-creds encrypt --with-key=tpm2` (Linux) | Encrypted on disk, decrypted only by systemd when it starts the service, and bound to this machine's TPM2: the sealed file is useless elsewhere. Starts unattended. Only inside a systemd service with `LoadCredentialEncrypted=`. |
+| `file` | A plaintext file: `--crypto-pass-file FILE`, default `~/.pcloud_crypto_pass` | Simplest and works everywhere, but anyone who can read the file, a backup or the disk can decrypt your Crypto Folder (with access to your account). Opt-in: the default file is used only if you create it. |
+
+Prefer `prompt`, `keyring` or a TPM2-sealed `systemd` credential; use a
+plaintext file only when none of them fits.
+
+**`auto` (the default).** An explicitly given `--crypto-pass-file` is used.
+Otherwise the first of these that is available is used:
+
+1. `systemd`: `$CREDENTIALS_DIRECTORY/pcloud_crypto_pass` exists (only inside
+   a systemd service);
+2. `keyring`: the OS keyring has an entry (a keyring that cannot be reached,
+   for example without a D-Bus session, is skipped);
+3. `file`: `~/.pcloud_crypto_pass` exists;
+4. `prompt`: stdin is a terminal.
+
+If the source that is found holds a wrong passphrase, the unlock fails; `auto`
+does not go on to the next source. With an explicit source, only that one is
+used, and an error says what is missing and what to use instead. A service
+never prompts: with a missing source the daemon keeps the Crypto Folder
+locked and logs the reason. `--crypto-pass-file` can only be combined with
+`file` or `auto`.
+
+**See what this machine supports.** `pcloud-rs crypto sources` (or
+`pcloud-rs --json crypto sources`) lists the sources, their state here, the
+one `auto` would use, and TPM2 support for systemd-creds. It never prints a
+passphrase. For example:
+
+```text
+$ pcloud-rs crypto sources
+Crypto Folder passphrase sources (--crypto-pass-source auto):
+  prompt   ready        asks "Crypto Passphrase: " when unlocking; kept in RAM only, never stored
+  keyring  stored       Secret Service: service "pcloud-rs", user "crypto-passphrase"
+                        a passphrase is stored (remove it with `pcloud-rs crypto keyring delete`)
+  systemd  missing      $CREDENTIALS_DIRECTORY/pcloud_crypto_pass
+                        only set inside a systemd service with LoadCredentialEncrypted=pcloud_crypto_pass; ...
+  file     missing      /home/you/.pcloud_crypto_pass
+                        plaintext on disk, opt-in: prefer prompt, keyring or systemd
+
+auto order: systemd > keyring > file > prompt
+would use:  keyring
+
+TPM2 for systemd-creds: yes
+  /dev/tpmrm0    present
+  /dev/tpm0      present
+  systemd-creds  /usr/bin/systemd-creds
+  has-tpm2       yes (systemd-analyze has-tpm2: +firmware +driver +system +subsystem +libraries)
+  TPM2 is usable: seal the passphrase with `systemd-creds encrypt --with-key=tpm2`
+```
+
+The TPM2 check looks for `/dev/tpmrm0` and `/dev/tpm0` and for
+`systemd-creds`, and asks systemd itself with `systemd-analyze has-tpm2`
+(systemd 257 and newer) or `systemd-creds has-tpm2` (older). The result is
+`yes` (usable), `partial` (some parts are missing, each one explained) or
+`no`. On Windows and macOS it reports that systemd-creds TPM2 sealing is
+Linux-only and points to the keyring and the prompt.
+
+#### Prompt
 
 ```sh
-( umask 077 && IFS= read -rsp 'Crypto Folder passphrase: ' p && echo && printf '%s\n' "$p" > ~/.pcloud_crypto_pass )
+pcloud-rs --crypto-pass-source prompt crypto check   # asks "Crypto Passphrase: "
+pcloud-rs ls -l "/Crypto Folder"                     # auto: prompts if nothing else is set up
+```
+
+Without a terminal (in scripts, cron or services) the prompt fails with an
+error that suggests `--crypto-pass-source keyring`, `--crypto-pass-source
+systemd` or `--crypto-pass-file`.
+
+#### OS keyring (Linux, Windows, macOS)
+
+```sh
+pcloud-rs crypto keyring set        # Crypto Passphrase: / Confirm Crypto Passphrase:
+pcloud-rs crypto keyring status     # stored or not; never prints it
+pcloud-rs --crypto-pass-source keyring crypto check
+pcloud-rs crypto keyring delete
+```
+
+On Linux the entry lives in the Secret Service of your desktop session
+(GNOME Keyring, KWallet or KeePassXC), reached over the session D-Bus with a
+pure-Rust client. On Windows it is a generic credential in Credential Manager
+(`pcloud-rs.exe crypto keyring set` in PowerShell), protected by your Windows
+login. A locked keyring may show its unlock dialog; pcloud-rs gives up after
+60 seconds. `pcloud-rs-fuse` started as a user service with your desktop
+session can use the keyring too.
+
+#### TPM2-sealed systemd credential (Linux)
+
+For `pcloud-rs-fuse` as a systemd user service (systemd 256 or newer for
+user-scoped credentials). First check for `TPM2 for systemd-creds: yes` in
+`pcloud-rs crypto sources`, then seal the passphrase (it is typed, never
+echoed, and never written to disk unencrypted):
+
+```sh
+mkdir -p ~/.config/credstore.encrypted
+systemd-ask-password -n 'Crypto Passphrase:' | systemd-creds encrypt --user --with-key=tpm2 \
+    --name=pcloud_crypto_pass - ~/.config/credstore.encrypted/pcloud_crypto_pass
+```
+
+Then uncomment `LoadCredentialEncrypted=pcloud_crypto_pass` in
+`~/.config/systemd/user/pcloud-rs.service` and run
+`systemctl --user daemon-reload && systemctl --user restart pcloud-rs.service`.
+The default `--crypto-pass-source auto` picks the credential up; use
+`--crypto-pass-source systemd` to require it. To check the credential without
+the daemon:
+
+```sh
+systemd-run --user --pty -p LoadCredentialEncrypted=pcloud_crypto_pass \
+    ~/.local/bin/pcloud-rs --crypto-pass-source systemd crypto check
+```
+
+For a system service (`User=` set to you), seal it as root into
+`/etc/credstore.encrypted` and load it from there:
+
+```sh
+sudo install -d -m 0700 /etc/credstore.encrypted
+sudo sh -c "systemd-ask-password -n 'Crypto Passphrase:' | systemd-creds encrypt --with-key=tpm2 \
+    --name=pcloud_crypto_pass - /etc/credstore.encrypted/pcloud_crypto_pass"
+# in the unit: LoadCredentialEncrypted=pcloud_crypto_pass:/etc/credstore.encrypted/pcloud_crypto_pass
+```
+
+`--with-key=host+tpm2` additionally binds the credential to this
+installation. Without a usable TPM2, `--with-key=host` still keeps the
+passphrase out of plaintext files, but its key is a file on the same disk.
+An explicit `--crypto-pass-source systemd` outside such a service fails with
+an error that explains the TPM2 status and suggests the keyring or the prompt.
+
+#### Plaintext file (opt-in)
+
+For compatibility with earlier versions and for machines where nothing else
+works. Create the file yourself; for example, in bash (the passphrase stays
+out of your shell history and the process list):
+
+```sh
+( umask 077 && IFS= read -rsp 'Crypto Passphrase: ' p && echo && printf '%s\n' "$p" > ~/.pcloud_crypto_pass )
 chmod 600 ~/.pcloud_crypto_pass
 ```
 
 The file holds the passphrase as is; one trailing newline (`\n` or `\r\n`) is
 removed. It must not be empty, contain NUL bytes or be larger than
 4096 bytes, and pcloud-rs warns if other users can access it or if it belongs
-to someone else. The file is read only when the Crypto Folder is unlocked, so
-commands that don't touch the Crypto Folder never read it.
+to someone else. `auto` uses `~/.pcloud_crypto_pass` when it exists; another
+file is used with `--crypto-pass-file FILE`.
+
+#### Check the Crypto Folder
 
 ```sh
 pcloud-rs crypto status             # is Crypto set up for this account?
-pcloud-rs crypto check              # unlock, verify the key pair, lock again
+pcloud-rs crypto check              # unlock, verify the key pair, lock again; shows the source used
 pcloud-rs ls -l "/Crypto Folder"    # decrypted names
 pcloud-rs --crypto-pass-file /path/to/passphrase-file ls "/Crypto Folder"
 ```
@@ -434,11 +604,16 @@ mkdir -p ~/pCloudDrive
 pcloud-rs-fuse      # mounts ~/pCloudDrive and runs in the foreground; Ctrl-C unmounts
 ```
 
+Run in a terminal without another passphrase source, it asks
+`Crypto Passphrase: ` once at startup.
+
 More examples:
 
 ```sh
 pcloud-rs-fuse --read-only ~/pCloudDrive
 pcloud-rs-fuse --no-crypto --cache-mb 256 ~/pCloudDrive
+pcloud-rs-fuse --crypto-pass-source prompt ~/pCloudDrive
+pcloud-rs-fuse --crypto-pass-source keyring ~/pCloudDrive
 pcloud-rs-fuse -v --crypto-pass-file /path/to/passphrase-file ~/pCloudDrive
 ```
 
@@ -459,8 +634,13 @@ connected"), and `pcloud-rs-fuse` refuses to start on it. Clean it up with
 is a template for a systemd **user** unit; nothing installs or enables it
 automatically. As shipped, it:
 
-- runs `%h/.local/bin/pcloud-rs-fuse --crypto-pass-file %h/.pcloud_crypto_pass %h/pCloudDrive`
-  (systemd expands `%h` to your home directory);
+- runs `%h/.local/bin/pcloud-rs-fuse --crypto-pass-source auto %h/pCloudDrive`
+  (systemd expands `%h` to your home directory), so the passphrase comes from
+  a systemd credential, the OS keyring or `~/.pcloud_crypto_pass`, in that
+  order (a service never prompts);
+- has a commented-out `LoadCredentialEncrypted=pcloud_crypto_pass` line for a
+  TPM2-sealed passphrase, with the setup commands in its comments (see
+  [TPM2-sealed systemd credential](#tpm2-sealed-systemd-credential-linux));
 - skips starting while a `pcloudcc.service` user unit is active, so that only
   one client owns the mount point (a skipped start is not a failure);
 - detaches a dead mount left by a crash with `fusermount3 -uz`, before it
@@ -472,7 +652,8 @@ automatically. As shipped, it:
 - starts with your user session (`WantedBy=default.target`).
 
 Install it after logging in with `pcloud-rs login` (and, if you use the Crypto
-Folder, creating the passphrase file):
+Folder, setting up a passphrase source: `pcloud-rs crypto keyring set`, a
+systemd credential, or a passphrase file):
 
 ```sh
 mkdir -p ~/.local/bin ~/.config/systemd/user ~/pCloudDrive
@@ -491,10 +672,11 @@ systemctl --user disable --now pcloud-rs.service
 ```
 
 Edit the paths in `ExecStart`, `ExecStartPre` and `ExecStopPost` if your
-mount point, binary or passphrase file are elsewhere. Add `--state-dir` to
-`ExecStart` if you use a non-default state directory, or `--no-crypto` if you
-don't use the Crypto Folder. Without a passphrase file the drive is still
-mounted, with the Crypto Folder locked.
+mount point or binary are elsewhere. Add `--state-dir` to `ExecStart` if you
+use a non-default state directory, `--crypto-pass-file FILE` for a passphrase
+file elsewhere, or `--no-crypto` if you don't use the Crypto Folder. Without a
+passphrase source the drive is still mounted, with the Crypto Folder locked
+(the log says why).
 
 ### Replacing pcloudcc
 
@@ -517,7 +699,10 @@ mounted, with the Crypto Folder locked.
 | Device id (random, created on first use) | `STATE_DIR/deviceid` | |
 | API host (learned at login) | `STATE_DIR/apiserver`, otherwise `binapi.pcloud.com` | `--host HOST` |
 | Write spool of the daemon | `STATE_DIR/spool/` (mode 0700) | `--state-dir DIR` |
-| Crypto Folder passphrase file | `$HOME/.pcloud_crypto_pass` | `--crypto-pass-file FILE` |
+| Crypto Folder passphrase source | `auto`: systemd credential, then OS keyring, then passphrase file, then prompt | `--crypto-pass-source SOURCE` |
+| Crypto Folder passphrase file | `$HOME/.pcloud_crypto_pass` (used only if it exists) | `--crypto-pass-file FILE` |
+| OS keyring entry | service `pcloud-rs`, user `crypto-passphrase` | |
+| systemd credential | `$CREDENTIALS_DIRECTORY/pcloud_crypto_pass` | `LoadCredentialEncrypted=` in the unit |
 | Mount point | `$HOME/pCloudDrive` | `pcloud-rs-fuse MOUNTPOINT` |
 | `batch-mv` journal | `PLAN.journal.jsonl` | `--journal PATH` |
 | Log of the systemd unit | `~/.local/state/pcloud-rs-fuse.log` | edit the unit |
@@ -530,10 +715,10 @@ mounted, with the Crypto Folder locked.
 |---|---|
 | 0 | Success |
 | 1 | Any other error (network, TLS, authentication, invalid argument, local I/O) |
-| 2 | Usage error, or `rm`/`rmdir` without both `--allow-delete` and `--yes` (checked before anything else is done) |
+| 2 | Usage error, for example `--crypto-pass-file` with a `--crypto-pass-source` other than `file` or `auto`, or `rm`/`rmdir` without both `--allow-delete` and `--yes` (checked before anything else is done) |
 | 3 | Not logged in |
 | 4 | Remote path not found |
-| 5 | Crypto Folder error, for example a wrong passphrase, an unreadable passphrase file or a failed integrity check |
+| 5 | Crypto Folder error, for example a wrong passphrase, no usable passphrase source (an unreadable file, no keyring entry, no terminal for the prompt, no systemd credential), an unreachable OS keyring or a failed integrity check |
 | 6 | Refused by a safety rule |
 | 7 | The destination already exists |
 | 8 | Some items failed (`verify` mismatches or errors, `batch-mv` failures) |
@@ -553,7 +738,12 @@ needs no account, no network and no FUSE. It covers the binapi protocol,
 login and 2FA, Crypto Folder key handling and the encrypted file format,
 uploads, moves and deletes with their safety checks, the batch journal and
 resuming, the daemon's file system logic and read cache, the CLI's argument
-handling, and checks that trace logs never contain secrets.
+handling, the passphrase sources and the TPM2 check, and checks that trace
+logs never contain secrets. The passphrase tests use an in-memory keyring, a
+scripted prompt and a fake machine for the TPM2 check; the CLI tests that
+reach the keyring code run with a temporary `HOME` and a D-Bus address that
+does not exist, so no test ever reads or writes your real OS keyring or
+passphrase file.
 
 **Kernel-level FUSE test (opt-in).** `crates/pcloud-fuse/tests/mount.rs`
 mounts the file system, backed by the fake server, on a temporary directory
@@ -589,10 +779,19 @@ may need adjustments. To test against new vectors, copy them over
 
 ## Security notes
 
-- Together with access to your pCloud account, the passphrase file is all it
-  takes to decrypt your Crypto Folder. Keep it private (`chmod 600`, owned by
-  you), ideally on an encrypted disk. If you don't use the Crypto Folder,
-  don't create it, or mount with `--no-crypto`.
+- Together with access to your pCloud account, the passphrase is all it
+  takes to decrypt your Crypto Folder. Prefer the prompt, the OS keyring or a
+  TPM2-sealed systemd credential to a plaintext passphrase file (see the
+  trade-offs in [Crypto Folder passphrase](#crypto-folder-passphrase)). If you
+  do use a file, keep it private (`chmod 600`, owned by you), ideally on an
+  encrypted disk. If you don't use the Crypto Folder, set up no source, or
+  mount with `--no-crypto`.
+- The passphrase is read from its source only when the Crypto Folder is
+  unlocked, kept in zeroized memory, and never logged or printed;
+  `crypto sources` and `crypto keyring status` only say whether it is there.
+  On Linux it travels to and from the Secret Service over your private
+  session D-Bus without the Secret Service's optional extra session
+  encryption.
 - Crypto Folder data cannot be recovered without the passphrase, so keep a
   safe copy of it as well.
 - The `token` file in the state directory grants access to your pCloud
