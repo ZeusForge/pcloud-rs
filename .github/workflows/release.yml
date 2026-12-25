@@ -53,15 +53,12 @@ jobs:
           cp target/release/pcloud-rs target/release/pcloud-rs-fuse "dist/$name/"
           cp crates/pcloud-fuse/dist/pcloud-rs.service README.md LICENSE "dist/$name/"
           tar -C dist -czf "dist/$name.tar.gz" "$name"
-          (cd dist && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
           ls -l dist
 
       - uses: actions/upload-artifact@v4
         with:
           name: linux-${{ matrix.target }}
-          path: |
-            dist/*.tar.gz
-            dist/*.sha256
+          path: dist/*.tar.gz
           if-no-files-found: error
 
   windows:
@@ -86,20 +83,50 @@ jobs:
           mkdir -p "dist/$name"
           cp target/release/pcloud-rs.exe "dist/$name/"
           cp README.md LICENSE "dist/$name/"
-          (cd dist && 7z a -tzip "$name.zip" "$name" >/dev/null && sha256sum "$name.zip" > "$name.zip.sha256")
+          (cd dist && 7z a -tzip "$name.zip" "$name" >/dev/null)
           ls -l dist
 
       - uses: actions/upload-artifact@v4
         with:
           name: windows-x86_64-pc-windows-msvc
-          path: |
-            dist/*.zip
-            dist/*.sha256
+          path: dist/*.zip
+          if-no-files-found: error
+
+  windows-arm64:
+    name: Windows (aarch64-pc-windows-msvc)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-pc-windows-msvc
+
+      # Cross-compiled on the x86_64 Windows runner; the ARM64 binary cannot run
+      # here, so the tests run in the native Windows x86_64 job instead.
+      # The FUSE mount daemon (pcloud-rs-fuse) is Linux-only; build the CLI.
+      - name: Build
+        run: cargo build --release --locked -p pcloud-cli --target aarch64-pc-windows-msvc
+
+      - name: Package
+        shell: bash
+        run: |
+          name="pcloud-rs-${TAG}-aarch64-pc-windows-msvc"
+          mkdir -p "dist/$name"
+          cp target/aarch64-pc-windows-msvc/release/pcloud-rs.exe "dist/$name/"
+          cp README.md LICENSE "dist/$name/"
+          (cd dist && 7z a -tzip "$name.zip" "$name" >/dev/null)
+          ls -l dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-aarch64-pc-windows-msvc
+          path: dist/*.zip
           if-no-files-found: error
 
   release:
     name: Publish release
-    needs: [linux, windows]
+    needs: [linux, windows, windows-arm64]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/download-artifact@v4
@@ -107,11 +134,20 @@ jobs:
           path: assets
           merge-multiple: true
 
-      - name: Check assets
+      - name: Check assets and write SHA256SUMS.txt
         run: |
-          ls -l assets
-          test "$(ls assets/*.tar.gz | wc -l)" -ge 1
-          test -f "assets/pcloud-rs-${TAG}-x86_64-pc-windows-msvc.zip"
+          cd assets
+          ls -l
+          test -f "pcloud-rs-${TAG}-x86_64-unknown-linux-gnu.tar.gz"
+          test -f "pcloud-rs-${TAG}-x86_64-pc-windows-msvc.zip"
+          test -f "pcloud-rs-${TAG}-aarch64-pc-windows-msvc.zip"
+          # The Linux ARM64 archive is included when that build produced it.
+          sha256sum pcloud-rs-${TAG}-*.tar.gz pcloud-rs-${TAG}-*.zip > SHA256SUMS.txt
+          for f in pcloud-rs-${TAG}-*.tar.gz pcloud-rs-${TAG}-*.zip; do
+            sha256sum "$f" > "$f.sha256"
+          done
+          ls -l
+          cat SHA256SUMS.txt
 
       - name: Publish
         env:

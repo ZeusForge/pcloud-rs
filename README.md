@@ -270,8 +270,10 @@ prebuilt archives, so you do not need Rust to install them:
 | Linux x86\_64 | `pcloud-rs-<tag>-x86_64-unknown-linux-gnu.tar.gz` | `pcloud-rs`, `pcloud-rs-fuse`, `pcloud-rs.service`, `README.md`, `LICENSE` |
 | Linux ARM64 | `pcloud-rs-<tag>-aarch64-unknown-linux-gnu.tar.gz` | `pcloud-rs`, `pcloud-rs-fuse`, `pcloud-rs.service`, `README.md`, `LICENSE` |
 | Windows x86\_64 | `pcloud-rs-<tag>-x86_64-pc-windows-msvc.zip` | `pcloud-rs.exe`, `README.md`, `LICENSE` |
+| Windows ARM64 | `pcloud-rs-<tag>-aarch64-pc-windows-msvc.zip` | `pcloud-rs.exe`, `README.md`, `LICENSE` |
 
-Every archive has a matching `.sha256` file. The FUSE mount daemon
+Every archive has a matching `.sha256` file, and `SHA256SUMS.txt` lists the
+SHA-256 of every archive in the release. The FUSE mount daemon
 `pcloud-rs-fuse` is Linux-only, so the Windows archive contains only the
 command-line tool `pcloud-rs.exe`.
 
@@ -293,13 +295,15 @@ Make sure `~/.local/bin` is on your `PATH`. The included `pcloud-rs.service`
 is a systemd user unit template; see
 [Run as a systemd user service](#run-as-a-systemd-user-service).
 
-**Windows.** Download `pcloud-rs-<tag>-x86_64-pc-windows-msvc.zip` and its
-`.sha256` file from the
+**Windows.** Download `pcloud-rs-<tag>-x86_64-pc-windows-msvc.zip` on x86\_64
+PCs, or `pcloud-rs-<tag>-aarch64-pc-windows-msvc.zip` on ARM64 PCs (for example
+Snapdragon devices), together with its `.sha256` file from the
 [latest release](https://github.com/ZeusForge/pcloud-rs/releases/latest).
 In PowerShell:
 
 ```powershell
-# Replace <tag> with the release tag, for example v0.1.0.
+# Replace <tag> with the release tag, for example v0.1.0, and use the
+# x86_64 or aarch64 archive that matches your PC.
 Get-FileHash .\pcloud-rs-<tag>-x86_64-pc-windows-msvc.zip -Algorithm SHA256
 Get-Content .\pcloud-rs-<tag>-x86_64-pc-windows-msvc.zip.sha256
 Expand-Archive .\pcloud-rs-<tag>-x86_64-pc-windows-msvc.zip -DestinationPath .
