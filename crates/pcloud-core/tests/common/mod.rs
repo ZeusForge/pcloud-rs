@@ -907,7 +907,8 @@ impl FakeServer {
         Ok(id)
     }
 
-    fn serve(self: Arc<Self>, host: String, mut s: TcpStream) {
+    /// Answer requests on `s` (a TCP stream, or a TLS stream on top of one) until it closes.
+    pub fn serve<S: Read + Write>(self: Arc<Self>, host: String, mut s: S) {
         loop {
             let mut lb = [0u8; 2];
             if s.read_exact(&mut lb).is_err() {

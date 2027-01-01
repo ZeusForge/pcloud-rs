@@ -18,6 +18,7 @@ pub mod crypto;
 pub mod error;
 pub mod ids;
 pub mod meta;
+pub mod net;
 pub mod ops;
 pub mod passphrase;
 pub mod proto;
@@ -25,5 +26,5 @@ pub mod secret;
 pub mod state;
 pub mod transport;
 
-pub use error::{CryptoError, Error, Result};
+pub use error::{ConnectError, ConnectKind, ConnectStage, CryptoError, Error, Result};
 pub use ids::{FileId, FolderId};

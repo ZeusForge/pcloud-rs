@@ -10,15 +10,43 @@
 //! * [`ApiClient::call_delete`]: [`DELETE_COMMANDS`] only, and only with a
 //!   [`DeleteGuard`] the caller had to construct explicitly.
 //!
-//! Mutations are serialised (one at a time per client) and are retried at
-//! most once: only when a *reused* pooled connection failed with an I/O or TLS
-//! error before a single response byte arrived (the stale keep-alive case).
-//! A failure on a fresh connection, or after any part of a reply, is reported
-//! as is, because the server may already have executed the mutation.
+//! # Retries
+//!
+//! Every call has one budget of [`NetConfig::retries`] retries, with
+//! exponential backoff and jitter between the attempts
+//! ([`crate::net::backoff_delay`]). What may be repeated depends on how far
+//! the failed attempt got:
+//!
+//! * **The connection could not be set up** (refused, reset or no answer
+//!   during the TCP connect or the TLS handshake, [`Error::Connect`]): no
+//!   request was sent, so the attempt is repeated on a new connection for
+//!   every kind of call, mutations included.
+//! * **A read-only call failed after the request was sent** (I/O error,
+//!   undecodable reply): repeated as well; reading twice does no harm.
+//! * **A mutation failed after the request was sent**: reported as is, because
+//!   the server may already have executed it. The one exception is the stale
+//!   keep-alive case below.
+//!
+//! A *reused* pooled connection that fails with an I/O error before a single
+//! response byte arrived was most likely closed by the server while it sat
+//! idle. The request is then sent once more on a new connection, straight
+//! away and without using up the retry budget; this is the only case in which
+//! a mutation is sent a second time. After any part of a reply it never is.
+//!
+//! Mutations are serialised (one at a time per client).
+//!
+//! # New connections
+//!
+//! Connections are kept and reused ([`ApiClient::with_max_idle`]). Every new
+//! one first waits for a slot of the [`ConnectLimiter`]
+//! ([`NetConfig::connect_rate`] per second), because pCloud refuses
+//! connections that arrive too quickly.
 
 use crate::error::{Error, Result};
+use crate::net::{ConnectLimiter, NetConfig};
 use crate::proto::{Request, Value};
 use crate::transport::{Conn, Connector, DEFAULT_HOST};
+use std::path::Path;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -103,8 +131,8 @@ impl DeleteGuard {
     }
 }
 
-const MAX_TRIES: u32 = 3;
-const MAX_POOL: usize = 4;
+/// Idle connections kept for reuse unless [`ApiClient::with_max_idle`] says otherwise.
+pub const DEFAULT_MAX_IDLE: usize = 4;
 /// Largest readfile payload accepted per request.
 pub const MAX_READ_CHUNK: u64 = 16 << 20;
 
@@ -112,10 +140,13 @@ pub struct ApiClient {
     connector: Box<dyn Connector>,
     host: Mutex<String>,
     pool: Mutex<Vec<Conn>>,
+    max_idle: usize,
     min_interval: Option<Duration>,
     last_call: Mutex<Option<Instant>>,
     /// Serialises mutations (mutation concurrency 1).
     write_lock: Mutex<()>,
+    net: NetConfig,
+    limiter: ConnectLimiter,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -124,15 +155,73 @@ enum Kind {
     Delete,
 }
 
+/// The retry budget of one API call, shared by all its attempts.
+struct Retries<'a> {
+    net: &'a NetConfig,
+    command: &'static str,
+    used: u32,
+}
+
+impl<'a> Retries<'a> {
+    fn new(net: &'a NetConfig, command: &'static str) -> Self {
+        Retries { net, command, used: 0 }
+    }
+
+    /// After a failed attempt that may be repeated: wait before the next
+    /// one. `false` (without waiting) when the budget is used up.
+    fn wait(&mut self, e: &Error) -> bool {
+        if self.used >= self.net.retries {
+            return false;
+        }
+        self.used += 1;
+        let delay = self.net.retry_delay(self.used);
+        let (retry, of, wait_ms) = (self.used, self.net.retries, delay.as_millis() as u64);
+        if retry == 1 {
+            // one line per call at the default log level; the rest with -v
+            tracing::warn!(command = self.command, "{e}; retrying in {wait_ms} ms (up to {of} retries)");
+        } else {
+            tracing::debug!(command = self.command, retry, of, wait_ms, "{e}; retrying");
+        }
+        std::thread::sleep(delay);
+        true
+    }
+
+    /// The error to report when no further attempt is made.
+    fn give_up(&self, e: Error) -> Error {
+        match e {
+            Error::Connect(mut c) if self.used > 0 => {
+                c.attempts = self.used + 1;
+                Error::Connect(c)
+            }
+            e => e,
+        }
+    }
+
+    fn succeeded(&self) {
+        if self.used > 0 {
+            tracing::info!(command = self.command, retries = self.used, "succeeded after retrying");
+        }
+    }
+}
+
+/// A failed request/response exchange: the error, and whether any byte of a
+/// response had arrived.
+type Failed = (Error, bool);
+
 impl ApiClient {
+    /// A client with the default [`NetConfig`].
     pub fn new(connector: Box<dyn Connector>, host: Option<String>) -> Self {
+        let net = NetConfig::default();
         ApiClient {
             connector,
             host: Mutex::new(host.unwrap_or_else(|| DEFAULT_HOST.to_string())),
             pool: Mutex::new(Vec::new()),
+            max_idle: DEFAULT_MAX_IDLE,
             min_interval: None,
             last_call: Mutex::new(None),
             write_lock: Mutex::new(()),
+            limiter: ConnectLimiter::new(net.connect_rate),
+            net,
         }
     }
 
@@ -140,6 +229,32 @@ impl ApiClient {
     pub fn with_rate_limit(mut self, per_sec: u32) -> Self {
         self.min_interval = (per_sec > 0).then(|| Duration::from_secs_f64(1.0 / f64::from(per_sec)));
         self
+    }
+
+    /// Use the retry policy, the read timeouts and the new-connection cap of
+    /// `net`. (The connect and write timeouts belong to the connector, see
+    /// [`crate::transport::TlsConnector::with_net`].)
+    pub fn with_net(mut self, net: NetConfig) -> Self {
+        self.limiter.set_rate(net.connect_rate);
+        self.net = net;
+        self
+    }
+
+    /// Share the new-connection cap with every other process that uses the
+    /// state directory `dir` (see [`ConnectLimiter::shared_in`]).
+    pub fn with_shared_connect_limit(mut self, dir: &Path) -> Self {
+        self.limiter = self.limiter.shared_in(dir);
+        self
+    }
+
+    /// Keep at most `n` idle connections for reuse (0: a new connection for every call).
+    pub fn with_max_idle(mut self, n: usize) -> Self {
+        self.max_idle = n;
+        self
+    }
+
+    pub fn net(&self) -> &NetConfig {
+        &self.net
     }
 
     pub fn host(&self) -> String {
@@ -167,30 +282,64 @@ impl ApiClient {
         }
     }
 
-    fn get_conn(&self) -> Result<Conn> {
-        self.get_conn_ex(true).map(|(c, _)| c)
-    }
-
-    /// Returns the connection and whether it was reused from the pool.
-    fn get_conn_ex(&self, allow_pooled: bool) -> Result<(Conn, bool)> {
-        let host = self.host();
+    /// A connection for the next attempt, and whether it was reused from the
+    /// pool. A new connection waits for its slot of the new-connection cap;
+    /// if it cannot be set up, the attempt is repeated here within the
+    /// call's retry budget. That is safe for every kind of call: no request
+    /// has been sent on a connection that never came up.
+    fn connection(&self, allow_pooled: bool, retries: &mut Retries) -> Result<(Conn, bool)> {
         if allow_pooled {
-            if let Some(c) = {
-                let mut p = self.pool.lock().unwrap_or_else(|e| e.into_inner());
-                let pos = p.iter().position(|c| c.host == host);
-                pos.map(|i| p.swap_remove(i))
-            } {
-                return Ok((c, true));
+            let host = self.host();
+            let mut p = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+            // the most recently used one: the least likely to have been closed by the server
+            if let Some(i) = p.iter().rposition(|c| c.host == host) {
+                return Ok((p.remove(i), true));
             }
         }
-        Ok((Conn::new(self.connector.connect(&host)?, host), false))
+        loop {
+            let host = self.host();
+            self.limiter.acquire();
+            match self.connector.connect(&host) {
+                Ok(stream) => return Ok((Conn::new(stream, host), false)),
+                Err(e) if e.is_transient() && retries.wait(&e) => {}
+                Err(e) => return Err(retries.give_up(e)),
+            }
+        }
     }
 
     fn put_conn(&self, c: Conn) {
         let mut p = self.pool.lock().unwrap_or_else(|e| e.into_inner());
-        if p.len() < MAX_POOL && c.host == self.host() {
+        if p.len() < self.max_idle && c.host == self.host() {
             p.push(c);
         }
+    }
+
+    /// One request and its response on `c`. `timeout` limits each wait for
+    /// response data.
+    fn exchange(
+        c: &mut Conn,
+        req: &Request,
+        payload: Option<&[u8]>,
+        data_max: Option<u64>,
+        timeout: Option<Duration>,
+    ) -> std::result::Result<(Value, Option<Vec<u8>>), Failed> {
+        c.set_read_timeout(timeout).map_err(|e| (e, false))?;
+        match payload {
+            Some(d) => c.send_with_data(req, d),
+            None => c.send(req),
+        }
+        .map_err(|e| (e, false))?;
+        let (res, answered) = c.recv_tracked();
+        let v = res.map_err(|e| (e, answered))?;
+        let mut data = None;
+        if let (Some(max), Ok(0)) = (data_max, v.result_code()) {
+            match v.get("data") {
+                Some(Value::Data(n)) => data = Some(c.read_data(*n, max).map_err(|e| (e, true))?),
+                _ => return Err((Error::Protocol(format!("{} response without data payload", req.command)), true)),
+            }
+        }
+        // a response with a non-zero result never carries data; the connection is reusable
+        Ok((v, data))
     }
 
     fn check_allowed(req: &Request) -> Result<()> {
@@ -258,32 +407,30 @@ impl ApiClient {
     fn mutate(&self, req: &Request, kind: Kind, data: Option<&[u8]>) -> Result<Value> {
         Self::check_kind(req, kind, data.is_some())?;
         let _serial = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut retries = Retries::new(&self.net, req.command);
+        // The reply may take long (an upload being committed) and a mutation
+        // that timed out cannot be repeated, so wait at least as long as before.
+        let timeout = self.net.mutation_read_timeout();
         let mut allow_pooled = true;
         loop {
             self.pace();
             tracing::debug!(command = req.command, params = ?req.params, payload = data.map(<[u8]>::len), "api write");
-            let (mut c, reused) = self.get_conn_ex(allow_pooled)?;
-            let sent = match data {
-                Some(d) => c.send_with_data(req, d),
-                None => c.send(req),
-            };
-            let (res, answered) = match sent {
-                Ok(()) => c.recv_tracked(),
-                Err(e) => (Err(e), false),
-            };
-            match res {
-                Ok(v) => {
+            // Only failures to set up a connection are retried in here: nothing was sent.
+            let (mut c, reused) = self.connection(allow_pooled, &mut retries)?;
+            match Self::exchange(&mut c, req, data, None, timeout) {
+                Ok((v, _)) => {
                     self.put_conn(c);
+                    retries.succeeded();
                     return Ok(v);
                 }
                 // A stale keep-alive connection: no byte of a response arrived, so
                 // the request was not answered. Never retry once the server replied
                 // (even partially or undecodably): it may have executed the mutation.
-                Err(e @ (Error::Io(_) | Error::Tls(_))) if reused && !answered => {
-                    tracing::debug!(command = req.command, error = %e, "pooled connection failed, retrying once on a fresh one");
+                Err((e @ Error::Io(_), false)) if reused => {
+                    tracing::debug!(command = req.command, error = %e, "pooled connection failed, retrying once on a new one");
                     allow_pooled = false;
                 }
-                Err(e) => return Err(e),
+                Err((e, _)) => return Err(e),
             }
         }
     }
@@ -307,35 +454,27 @@ impl ApiClient {
 
     fn call_inner(&self, req: &Request, data_max: Option<u64>) -> Result<(Value, Option<Vec<u8>>)> {
         Self::check_allowed(req)?;
-        let mut tries = 0;
+        let mut retries = Retries::new(&self.net, req.command);
+        let mut allow_pooled = true;
         loop {
-            tries += 1;
             self.pace();
-            tracing::debug!(command = req.command, params = ?req.params, try_ = tries, "api call");
-            match self.try_once(req, data_max) {
-                Ok(r) => return Ok(r),
-                Err(e) if e.is_transient() && tries < MAX_TRIES => {
-                    tracing::debug!(command = req.command, error = %e, "transient error, retrying");
-                    std::thread::sleep(Duration::from_millis(250 * u64::from(tries)));
+            tracing::debug!(command = req.command, params = ?req.params, retries = retries.used, "api call");
+            let (mut c, reused) = self.connection(allow_pooled, &mut retries)?;
+            match Self::exchange(&mut c, req, None, data_max, self.net.read_timeout) {
+                Ok(r) => {
+                    self.put_conn(c);
+                    retries.succeeded();
+                    return Ok(r);
                 }
-                Err(e) => return Err(e),
+                // A stale keep-alive connection (closed by the server while idle):
+                // go again on a new one, at once and outside the retry budget.
+                Err((e @ Error::Io(_), false)) if reused => {
+                    tracing::debug!(command = req.command, error = %e, "pooled connection failed, retrying on a new one");
+                    allow_pooled = false;
+                }
+                Err((e, _)) if e.is_transient() && retries.wait(&e) => {}
+                Err((e, _)) => return Err(retries.give_up(e)),
             }
         }
-    }
-
-    fn try_once(&self, req: &Request, data_max: Option<u64>) -> Result<(Value, Option<Vec<u8>>)> {
-        let mut c = self.get_conn()?;
-        c.send(req)?;
-        let v = c.recv()?;
-        let mut data = None;
-        if let (Some(max), Ok(0)) = (data_max, v.result_code()) {
-            match v.get("data") {
-                Some(Value::Data(n)) => data = Some(c.read_data(*n, max)?),
-                _ => return Err(Error::Protocol(format!("{} response without data payload", req.command))),
-            }
-        }
-        // a response with a non-zero result never carries data; connection is reusable
-        self.put_conn(c);
-        Ok((v, data))
     }
 }

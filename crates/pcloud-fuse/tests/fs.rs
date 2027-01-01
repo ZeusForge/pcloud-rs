@@ -16,7 +16,7 @@ use pcloud_core::crypto::userkeys::rsa_decrypt;
 use pcloud_core::ops::Client;
 use pcloud_core::proto::{DecodedRequest, Value};
 use pcloud_core::secret::AuthToken;
-use pcloud_core::{CryptoError, Error};
+use pcloud_core::{ConnectError, ConnectKind, ConnectStage, CryptoError, Error};
 use pcloud_fuse::fs::{errno_of, unlock_failure_is_permanent, FsConfig, PcloudFs, NAME_MAX};
 use pcloud_fuse::inodes::{Remote, ROOT_INO};
 use rsa::pkcs1::DecodeRsaPrivateKey;
@@ -931,6 +931,10 @@ fn errno_mapping() {
     assert!(unlock_failure_is_permanent(&Error::Crypto(CryptoError::WrongPassphrase)));
     assert!(unlock_failure_is_permanent(&api(2000)));
     assert!(!unlock_failure_is_permanent(&Error::Io(std::io::Error::other("x"))));
+    // a connection that could not be set up (refused, reset, handshake timeout): an I/O error, and worth another try
+    let refused = || Error::Connect(ConnectError::new("api-test.example", ConnectStage::Tcp, ConnectKind::Refused, "Connection refused"));
+    assert_eq!(errno_of(&refused()), Errno::EIO);
+    assert!(!unlock_failure_is_permanent(&refused()));
     // passphrase sources: a keyring that cannot be reached yet is retried,
     // a missing or unusable source is not
     assert!(!unlock_failure_is_permanent(&Error::Crypto(CryptoError::KeyringUnavailable("no session bus".into()))));

@@ -6,7 +6,7 @@
 pub mod verify;
 pub mod write;
 
-pub use verify::{parse_manifest, ManifestEntry, VerifyResult};
+pub use verify::{parse_manifest, HashResult, ManifestEntry, VerifyResult};
 pub use write::{Created, MoveOutcome, MovePlan, PutOutcome};
 
 use crate::api::{ApiClient, MAX_READ_CHUNK};
