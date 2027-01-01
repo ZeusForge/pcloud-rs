@@ -10,6 +10,7 @@ use pcloud_core::api::{ApiClient, DeleteGuard};
 use pcloud_core::auth::{self, Identity, LoginOutcome};
 use pcloud_core::batch::{self, BatchOptions, Journal, Outcome};
 use pcloud_core::meta::Entry;
+use pcloud_core::net::{self, NetConfig};
 use pcloud_core::ops::Client;
 use pcloud_core::passphrase::keyring::{KeyringError, OsKeyring, SecretStore, SERVICE, USER};
 use pcloud_core::passphrase::{self, PassSource, Resolver, SourcesReport, Terminal};
@@ -65,8 +66,35 @@ struct Cli {
     #[arg(long, global = true, value_name = "FILE")]
     crypto_pass_file: Option<PathBuf>,
     /// Maximum API requests per second (0 = unlimited).
-    #[arg(long, global = true, default_value_t = 20)]
+    #[arg(long, global = true, default_value_t = 20, env = "PCLOUD_RS_RATE_LIMIT")]
     rate_limit: u32,
+    /// Maximum new connections per second (0 = unlimited). pCloud refuses
+    /// connections above roughly 30 to 50 per second.
+    ///
+    /// The limit is shared by every pcloud-rs process that uses the same state
+    /// directory, so it also holds when many commands run in parallel.
+    #[arg(long, global = true, value_name = "N", default_value_t = net::DEFAULT_CONNECT_RATE, env = "PCLOUD_RS_CONNECT_RATE")]
+    connect_rate: u32,
+    /// Seconds allowed for connecting (TCP connect plus TLS handshake) before
+    /// a new connection is tried (0 = no limit).
+    #[arg(long, global = true, value_name = "SECS", default_value_t = net::DEFAULT_CONNECT_TIMEOUT_SECS, env = "PCLOUD_RS_CONNECT_TIMEOUT")]
+    connect_timeout: u64,
+    /// Seconds to wait for data from the server before a connection counts as
+    /// dead (0 = no limit).
+    ///
+    /// The limit applies to each wait for data. A transfer that keeps
+    /// delivering data is never cut off, however long it takes. Replies to
+    /// changes (uploads, moves, deletes) may take at least 180 seconds.
+    #[arg(long, global = true, value_name = "SECS", default_value_t = net::DEFAULT_READ_TIMEOUT_SECS, env = "PCLOUD_RS_READ_TIMEOUT")]
+    read_timeout: u64,
+    /// How many times a failed attempt is repeated, with growing, randomised
+    /// pauses in between (0 = never).
+    ///
+    /// Repeated: connections that are refused, reset or not answered while
+    /// connecting, and read-only requests whose connection failed. A change
+    /// that may have reached the server is never sent again.
+    #[arg(long, global = true, value_name = "N", default_value_t = net::DEFAULT_RETRIES, env = "PCLOUD_RS_RETRIES")]
+    retries: u32,
     /// Override the binapi host.
     #[arg(long, global = true, value_name = "HOST")]
     host: Option<String>,
@@ -101,7 +129,25 @@ enum Cmd {
     /// Show metadata of a file or folder.
     Stat { path: String },
     /// SHA-256 of a remote file's plaintext.
-    Hash { path: String },
+    Hash {
+        /// The remote file.
+        #[arg(required_unless_present = "batch", conflicts_with = "batch")]
+        path: Option<String>,
+        /// Hash every file named in LIST, one remote path per line (`-`
+        /// reads the list from stdin), in this one process.
+        ///
+        /// The files share a few kept-open connections, which spares a new
+        /// process and a new connection per file. Blank lines and lines that
+        /// start with `#` are skipped. A result is printed as soon as its
+        /// file is done, so with several files in flight the output can be
+        /// in another order than the list. A file that fails is reported on
+        /// stderr (with --json: in its output line) and the exit code is 8.
+        #[arg(long, value_name = "LIST")]
+        batch: Option<PathBuf>,
+        /// Files hashed in parallel with --batch (1-4).
+        #[arg(long, default_value_t = pcloud_core::ops::verify::DEFAULT_CONCURRENCY, requires = "batch", conflicts_with = "path")]
+        concurrency: usize,
+    },
     /// Download a file (use `-` for stdout).
     Get {
         remote: String,
@@ -245,6 +291,15 @@ fn main() -> ExitCode {
     install_panic_hook();
     let cli = Cli::parse();
     init_logging(cli.verbose);
+    // which value each setting got: from its option, its variable or the default
+    tracing::debug!(
+        connect_timeout = cli.connect_timeout,
+        read_timeout = cli.read_timeout,
+        retries = cli.retries,
+        connect_rate = cli.connect_rate,
+        rate_limit = cli.rate_limit,
+        "network settings"
+    );
     if let Err(msg) = check_delete_flags(&cli.cmd).and_then(|()| resolver(&cli).check_flags()) {
         if cli.json {
             println!("{}", serde_json::json!({"error": msg}));
@@ -304,7 +359,20 @@ fn api_client(cli: &Cli, state: &StateDir) -> Result<ApiClient> {
         Some(h) => Some(h.clone()),
         None => state.api_server()?,
     };
-    Ok(ApiClient::new(Box::new(TlsConnector::new()?), host).with_rate_limit(cli.rate_limit))
+    let net = net_config(cli);
+    let connector = TlsConnector::new()?.with_net(&net);
+    // The new-connection cap is shared through a file in the state directory:
+    // each command opens one connection, so a cap per process would not
+    // limit anything when many commands run in parallel.
+    Ok(ApiClient::new(Box::new(connector), host)
+        .with_net(net)
+        .with_shared_connect_limit(state.path())
+        .with_rate_limit(cli.rate_limit))
+}
+
+/// Timeouts, retries and the new-connection cap selected on the command line.
+fn net_config(cli: &Cli) -> NetConfig {
+    NetConfig::from_options(cli.connect_timeout, cli.read_timeout, cli.retries, cli.connect_rate)
 }
 
 fn client(cli: &Cli, state: &StateDir) -> Result<Client> {
@@ -333,6 +401,7 @@ fn run(cli: &Cli) -> Result<Done> {
         | Cmd::Rmdir { .. }
         | Cmd::BatchMv { .. }
         | Cmd::Verify { .. } => run_phase2(cli, &state),
+        Cmd::Hash { batch: Some(list), concurrency, .. } => hash_batch(cli, &state, list, *concurrency),
         _ => run_phase1(cli, &state).map(|()| Done::Ok),
     }
 }
@@ -377,7 +446,9 @@ fn run_phase1(cli: &Cli, state: &StateDir) -> Result<()> {
             }
             Ok(())
         }
-        Cmd::Hash { path } => {
+        Cmd::Hash { path, .. } => {
+            // without a path this is `hash --batch`, which `run` handles
+            let path = path.as_deref().ok_or_else(|| Error::Invalid("hash needs a PATH or --batch LIST".into()))?;
             let c = client(cli, state)?;
             let e = c.resolve(path)?;
             if e.is_folder {
@@ -540,6 +611,73 @@ fn verify(cli: &Cli, c: &Client, manifest: &Path, concurrency: usize, base: &str
         eprintln!("verified {} files: {} ok, {} failed", res.len(), res.len() - bad, bad);
     }
     Ok(if bad == 0 { Done::Ok } else { Done::Failed(format!("verify: {bad} of {} files failed", res.len())) })
+}
+
+/// One line of a `hash --batch` list: a remote path, or `None` for a blank
+/// line or a `#` comment (the rules of manifests and move plans).
+fn listed_path(line: &str) -> Option<String> {
+    let l = line.strip_suffix('\r').unwrap_or(line);
+    (!l.trim().is_empty() && !l.trim_start().starts_with('#')).then(|| l.to_string())
+}
+
+/// `hash --batch`: the SHA-256 of every file named in `list`, in this one
+/// process and over kept-open connections. Each result is printed as soon as
+/// it is ready, and the list is read as the work proceeds, so both may be
+/// pipes to a program that feeds paths and reads results.
+fn hash_batch(cli: &Cli, state: &StateDir, list: &Path, concurrency: usize) -> Result<Done> {
+    let input: Box<dyn BufRead + Send> = if list == Path::new("-") {
+        Box::new(std::io::BufReader::new(std::io::stdin()))
+    } else {
+        let file = std::fs::File::open(list).map_err(|e| Error::Invalid(format!("cannot read {}: {e}", list.display())))?;
+        Box::new(std::io::BufReader::new(file))
+    };
+    let c = client(cli, state)?;
+    // The first failure to read the list or to write a result ends the run:
+    // no further path is taken, and the files in flight are finished.
+    let broken: std::sync::Mutex<Option<std::io::Error>> = std::sync::Mutex::new(None);
+    let is_broken = || broken.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+    let fail = |e: std::io::Error| {
+        broken.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert(e);
+    };
+    let paths = input
+        .lines()
+        .map_while(|line| match line {
+            Ok(l) if !is_broken() => Some(l),
+            Ok(_) => None,
+            Err(e) => {
+                fail(e);
+                None
+            }
+        })
+        .filter_map(|l| listed_path(&l));
+    let json = cli.json;
+    let (mut ok, mut failed) = (0usize, 0usize);
+    let out = std::io::stdout();
+    c.hash_each(paths, concurrency, |r| {
+        match r.error {
+            None => ok += 1,
+            Some(_) => failed += 1,
+        }
+        let written = match (&r.sha256, &r.error) {
+            _ if json => writeln!(out.lock(), "{}", serde_json::to_string(&r).unwrap_or_else(|_| "{}".into())),
+            (Some(sha256), _) => writeln!(out.lock(), "{sha256}  {}", r.path),
+            (None, error) => {
+                eprintln!("pcloud-rs: {}: {}", r.path, error.as_deref().unwrap_or("failed"));
+                Ok(())
+            }
+        };
+        if let Err(e) = written {
+            fail(e);
+        }
+    });
+    if let Some(e) = broken.into_inner().unwrap_or_else(|e| e.into_inner()) {
+        return Err(Error::Io(e));
+    }
+    let total = ok + failed;
+    if !json {
+        eprintln!("hashed {total} files: {ok} ok, {failed} failed");
+    }
+    Ok(if failed == 0 { Done::Ok } else { Done::Failed(format!("hash: {failed} of {total} files failed")) })
 }
 
 fn print_entry(e: &Entry, long: bool) {
@@ -829,5 +967,77 @@ mod tests {
         }
         assert!(parse(&["--crypto-pass-source", "Keyring", "status"]).is_err());
         assert!(parse(&["--crypto-pass-source", "tpm2", "status"]).is_err());
+    }
+
+    #[test]
+    fn hash_takes_a_path_or_a_list() {
+        let parse = |args: &[&str]| Cli::try_parse_from(["pcloud-rs"].iter().chain(args)).map(|c| c.cmd);
+        match parse(&["hash", "/a b.txt"]).unwrap() {
+            Cmd::Hash { path, batch, concurrency } => assert_eq!((path.as_deref(), batch, concurrency), (Some("/a b.txt"), None, 4)),
+            other => panic!("{other:?}"),
+        }
+        match parse(&["hash", "--batch", "-", "--concurrency", "2"]).unwrap() {
+            Cmd::Hash { path, batch, concurrency } => assert_eq!((path, batch, concurrency), (None, Some(PathBuf::from("-")), 2)),
+            other => panic!("{other:?}"),
+        }
+        // one of the two, and --concurrency only with a list
+        for bad in [&["hash"][..], &["hash", "/a", "--batch", "list"], &["hash", "/a", "--concurrency", "2"], &["hash", "--batch"]] {
+            assert!(parse(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_list_has_one_path_per_line() {
+        assert_eq!(listed_path("/Photos/a b.jpg").as_deref(), Some("/Photos/a b.jpg"));
+        // Windows line ends are dropped, other spaces belong to the name
+        assert_eq!(listed_path("/Photos/a.jpg\r").as_deref(), Some("/Photos/a.jpg"));
+        assert_eq!(listed_path("/Photos/a.jpg ").as_deref(), Some("/Photos/a.jpg "));
+        assert_eq!(listed_path("/Photos/#1.jpg").as_deref(), Some("/Photos/#1.jpg"));
+        for skipped in ["", "   ", "\r", "# a comment", "  # indented comment"] {
+            assert_eq!(listed_path(skipped), None, "{skipped:?}");
+        }
+    }
+
+    /// The network options and their environment variables.
+    const NET_OPTIONS: [(&str, &str); 5] = [
+        ("rate_limit", "PCLOUD_RS_RATE_LIMIT"),
+        ("connect_rate", "PCLOUD_RS_CONNECT_RATE"),
+        ("connect_timeout", "PCLOUD_RS_CONNECT_TIMEOUT"),
+        ("read_timeout", "PCLOUD_RS_READ_TIMEOUT"),
+        ("retries", "PCLOUD_RS_RETRIES"),
+    ];
+
+    #[test]
+    fn network_options_default_to_what_the_speed_test_showed() {
+        if NET_OPTIONS.iter().any(|(_, var)| std::env::var_os(var).is_some()) {
+            return; // the caller's environment overrides the defaults, as it should
+        }
+        let cli = Cli::try_parse_from(["pcloud-rs", "status"]).unwrap();
+        assert_eq!((cli.rate_limit, cli.connect_rate, cli.connect_timeout, cli.read_timeout, cli.retries), (20, 10, 20, 60, 5));
+        assert_eq!(net_config(&cli), NetConfig::default());
+    }
+
+    #[test]
+    fn network_options_are_global_flags() {
+        let parse = |args: &[&str]| Cli::try_parse_from(["pcloud-rs"].iter().chain(args)).map(|c| (net_config(&c), c.rate_limit));
+        let before = ["--connect-timeout", "5", "--read-timeout", "30", "--retries", "2", "--connect-rate", "4", "--rate-limit", "7", "ls", "/"];
+        assert_eq!(parse(&before).unwrap(), (NetConfig::from_options(5, 30, 2, 4), 7));
+        // after the subcommand too; 0 switches a limit off
+        let after = ["ls", "/", "--connect-timeout", "0", "--read-timeout", "0", "--retries", "0", "--connect-rate", "0", "--rate-limit", "0"];
+        let (net, rate_limit) = parse(&after).unwrap();
+        assert_eq!((net.connect_timeout, net.read_timeout, net.retries, net.connect_rate, rate_limit), (None, None, 0, 0, 0));
+        for bad in [["--retries", "-1"], ["--connect-timeout", "soon"], ["--read-timeout", "1.5"], ["--connect-rate", "many"]] {
+            assert!(parse(&[bad[0], bad[1], "status"]).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn network_options_have_environment_variables() {
+        let cmd = Cli::command();
+        for (id, var) in NET_OPTIONS {
+            let arg = cmd.get_arguments().find(|a| a.get_id() == id).unwrap_or_else(|| panic!("no option {id}"));
+            assert_eq!(arg.get_env(), Some(std::ffi::OsStr::new(var)), "{id}");
+            assert!(arg.is_global_set(), "{id}");
+        }
     }
 }

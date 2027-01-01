@@ -8,9 +8,22 @@
 use std::path::Path;
 use std::process::{Command, Stdio};
 
+/// The network options and their environment variables.
+const NET_OPTIONS: [(&str, &str); 5] = [
+    ("--rate-limit", "PCLOUD_RS_RATE_LIMIT"),
+    ("--connect-rate", "PCLOUD_RS_CONNECT_RATE"),
+    ("--connect-timeout", "PCLOUD_RS_CONNECT_TIMEOUT"),
+    ("--read-timeout", "PCLOUD_RS_READ_TIMEOUT"),
+    ("--retries", "PCLOUD_RS_RETRIES"),
+];
+
 fn bin() -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_pcloud-rs"));
     c.env_remove("RUST_LOG");
+    // no network settings from the caller's environment
+    for (_, var) in NET_OPTIONS {
+        c.env_remove(var);
+    }
     c
 }
 
@@ -51,6 +64,104 @@ fn help_lists_phase1_commands() {
     let s = String::from_utf8_lossy(&out.stdout);
     for cmd in ["login", "status", "ls", "stat", "hash", "get", "crypto"] {
         assert!(s.contains(cmd), "missing {cmd} in help:\n{s}");
+    }
+}
+
+#[test]
+fn help_documents_the_network_options() {
+    let out = bin().arg("--help").output().unwrap();
+    assert!(out.status.success());
+    let s = String::from_utf8_lossy(&out.stdout);
+    for (flag, var) in NET_OPTIONS {
+        assert!(s.contains(flag), "missing {flag} in help:\n{s}");
+        assert!(s.contains(&format!("[env: {var}=]")), "missing {var} in help:\n{s}");
+    }
+    for want in ["--connect-rate <N>", "--connect-timeout <SECS>", "--read-timeout <SECS>", "--retries <N>", "each wait for data"] {
+        assert!(s.contains(want), "missing {want:?} in help:\n{s}");
+    }
+}
+
+#[test]
+fn network_options_are_read_from_the_environment() {
+    let dir = tempfile::tempdir().unwrap();
+    let sd = dir.path().join("state");
+    let status = |c: &mut Command| c.arg("--state-dir").arg(&sd).arg("status").output().unwrap();
+    for (flag, var) in NET_OPTIONS {
+        // a valid value is accepted: the command gets as far as the missing login
+        let out = status(bin().env(var, "3"));
+        assert_eq!(out.status.code(), Some(3), "{var}=3: {}", stderr(&out));
+        // an invalid one is a usage error that names the option
+        let out = status(bin().env(var, "lots"));
+        assert_eq!(out.status.code(), Some(2), "{var}=lots: {}", stderr(&out));
+        assert!(stderr(&out).contains(flag), "{var}=lots: {}", stderr(&out));
+    }
+    assert!(!sd.exists(), "nothing was written");
+}
+
+/// The `network settings` line that `-vv` logs, as its `key=value` words.
+fn network_settings(c: &mut Command) -> Vec<String> {
+    let out = c.output().unwrap();
+    assert_eq!(out.status.code(), Some(3), "stops at the missing login: {}", stderr(&out));
+    let log = stderr(&out);
+    let line = log.lines().find(|l| l.contains("network settings")).unwrap_or_else(|| panic!("no network settings in:\n{log}"));
+    line.split_whitespace().map(String::from).collect()
+}
+
+#[test]
+fn the_command_line_wins_over_the_environment_and_the_environment_over_the_default() {
+    let dir = tempfile::tempdir().unwrap();
+    let sd = dir.path().join("state");
+    let sd = sd.to_str().unwrap();
+    let has = |words: &[String], want: &[&str]| {
+        for w in want {
+            assert!(words.iter().any(|x| x == w), "missing {w} in {words:?}");
+        }
+    };
+    // the defaults, chosen from the speed test
+    let words = network_settings(bin().args(["-vv", "--state-dir", sd, "status"]));
+    has(&words, &["connect_timeout=20", "read_timeout=60", "retries=5", "connect_rate=10", "rate_limit=20"]);
+    // every setting from its variable
+    let mut c = bin();
+    for (_, var) in NET_OPTIONS {
+        c.env(var, "7");
+    }
+    let words = network_settings(c.args(["-vv", "--state-dir", sd, "status"]));
+    has(&words, &["connect_timeout=7", "read_timeout=7", "retries=7", "connect_rate=7", "rate_limit=7"]);
+    // options win over the variables, before the command and after it
+    let mut c = bin();
+    for (_, var) in NET_OPTIONS {
+        c.env(var, "7");
+    }
+    let args = ["-vv", "--retries", "2", "--connect-rate", "3", "--state-dir", sd, "status", "--read-timeout", "4", "--connect-timeout", "0"];
+    let words = network_settings(c.args(args));
+    has(&words, &["retries=2", "connect_rate=3", "read_timeout=4", "connect_timeout=0", "rate_limit=7"]);
+}
+
+#[test]
+fn hash_batch_checks_its_arguments_before_anything_else() {
+    let dir = tempfile::tempdir().unwrap();
+    let sd = dir.path().join("state");
+    let list = dir.path().join("list.txt");
+    std::fs::write(&list, "# two files\n/Documents/a.txt\n\n/Documents/b.txt\n").unwrap();
+    let run = |args: &[&str]| bin().arg("--state-dir").arg(&sd).args(args).stdin(Stdio::null()).output().unwrap();
+    let list_arg = list.to_str().unwrap();
+    // usage errors: a path or a list, and --concurrency only with a list
+    for bad in [&["hash"][..], &["hash", "/a", "--batch", list_arg], &["hash", "/a", "--concurrency", "2"]] {
+        assert_eq!(run(bad).status.code(), Some(2), "{bad:?}");
+    }
+    // a list that cannot be read is named in the message
+    let out = run(&["hash", "--batch", "/no/such/list.txt"]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert!(stderr(&out).contains("cannot read /no/such/list.txt"), "{}", stderr(&out));
+    // with a readable list (a file or stdin) the next stop is the missing login
+    for args in [&["hash", "--batch", list_arg][..], &["hash", "--batch", "-", "--concurrency", "1"], &["--json", "hash", "--batch", list_arg]] {
+        let out = run(args);
+        assert_eq!(out.status.code(), Some(3), "{args:?}: {}", stderr(&out));
+    }
+    let out = bin().args(["hash", "--help"]).output().unwrap();
+    let help = String::from_utf8_lossy(&out.stdout);
+    for want in ["--batch <LIST>", "--concurrency", "one remote path per line"] {
+        assert!(help.contains(want), "missing {want:?} in:\n{help}");
     }
 }
 

@@ -296,6 +296,7 @@ fn error_kind(e: &Error) -> String {
         Error::Api { code, .. } => format!("pCloud API error {code}"),
         Error::Io(io) => format!("i/o error ({:?})", io.kind()),
         Error::Tls(_) => "TLS error".into(),
+        Error::Connect(c) => format!("cannot connect ({:?})", c.kind),
         Error::Decode(_) => "protocol decode error".into(),
         Error::Protocol(_) => "unexpected server response".into(),
         Error::Crypto(CryptoError::Integrity(_)) => "integrity check failed".into(),
@@ -318,11 +319,18 @@ fn error_kind(e: &Error) -> String {
 pub fn unlock_failure_is_permanent(e: &Error) -> bool {
     !matches!(
         e,
-        Error::Io(_) | Error::Tls(_) | Error::Decode(_) | Error::Protocol(_) | Error::Crypto(CryptoError::KeyringUnavailable(_))
+        Error::Io(_)
+            | Error::Tls(_)
+            | Error::Connect(_)
+            | Error::Decode(_)
+            | Error::Protocol(_)
+            | Error::Crypto(CryptoError::KeyringUnavailable(_))
     )
 }
 
-/// Errors after which the server state is unknown (the request may have been executed).
+/// Errors after which the server state is unknown (the request may have been
+/// executed). [`Error::Connect`] is not one of them: no request was sent on a
+/// connection that could not be set up.
 fn ambiguous(e: &Error) -> bool {
     matches!(e, Error::Io(_) | Error::Tls(_) | Error::Decode(_) | Error::Protocol(_))
 }

@@ -1,5 +1,5 @@
-//! batch-mv (plan parsing, dry run, apply, journal, resume after a crash) and
-//! manifest verification against the fake server.
+//! batch-mv (plan parsing, dry run, apply, journal, resume after a crash),
+//! manifest verification and batch hashing against the fake server.
 
 mod common;
 
@@ -238,4 +238,84 @@ fn verify_manifest_with_bounded_concurrency() {
     assert!(bad[1].error.as_deref().unwrap().contains("not found"));
     assert!(bad[2].error.is_some());
     assert!(srv.write_commands().is_empty(), "verify is read-only");
+}
+
+/// Every test file with its SHA-256, then three paths that cannot be hashed.
+fn hash_list(srv: &Arc<FakeServer>) -> (Vec<(String, String)>, Vec<String>) {
+    let st = srv.state.lock().unwrap();
+    let mut good = vec![("/Documents/hello.txt".to_string(), sha(&st.files[&50].plain))];
+    for &(id, n, _) in ENC_FILE_SIZES {
+        good.push((format!("/Crypto Folder/{n}"), sha(&st.files[&id].plain)));
+    }
+    let mut paths: Vec<String> = good.iter().map(|(p, _)| p.clone()).collect();
+    paths.extend(["/Documents/missing.bin", "/Documents", "no/leading/slash"].map(String::from));
+    (good, paths)
+}
+
+#[test]
+fn hash_each_hashes_a_list_in_one_client() {
+    let srv = FakeServer::new();
+    let dir = tempfile::tempdir().unwrap();
+    let c = client(&srv, &dir);
+    let (good, paths) = hash_list(&srv);
+    for conc in [0, 1, 3, 100] {
+        let mut got = Vec::new();
+        let taken = c.hash_each(paths.iter().cloned(), conc, |r| got.push(r));
+        assert_eq!((taken, got.len()), (paths.len(), paths.len()), "conc {conc}");
+        if conc <= 1 {
+            let order: Vec<&String> = got.iter().map(|r| &r.path).collect();
+            assert_eq!(order, paths.iter().collect::<Vec<_>>(), "one file in flight keeps the order of the list");
+        }
+        // every path is answered exactly once, whatever the order
+        got.sort_by_key(|r| paths.iter().position(|p| *p == r.path).unwrap());
+        for (r, (p, h)) in got.iter().zip(&good) {
+            assert_eq!((&r.path, r.sha256.as_ref(), r.error.as_ref()), (p, Some(h), None), "conc {conc}");
+            assert!(r.size.is_some());
+        }
+        let bad = &got[good.len()..];
+        assert!(bad.iter().all(|r| r.sha256.is_none() && r.size.is_none() && r.error.is_some()), "{bad:?}");
+        assert!(bad[0].error.as_deref().unwrap().contains("not found"), "{bad:?}");
+        assert!(bad[1].error.as_deref().unwrap().contains("is a folder"), "{bad:?}");
+    }
+    assert_eq!(c.hash_one(&good[0].0).sha256.as_ref(), Some(&good[0].1));
+    assert!(srv.write_commands().is_empty(), "hashing is read-only");
+    // An empty list is fine.
+    assert_eq!(c.hash_each(std::iter::empty(), 4, |_| panic!("nothing to report")), 0);
+    // The point of the batch: all those files over a handful of connections
+    // (at most 4 in flight, so at most 4 connections at a time are needed).
+    let connections = srv.state.lock().unwrap().hosts.len();
+    assert!(connections <= 8, "{connections} connections for {} files, hashed 4 times", paths.len());
+}
+
+#[test]
+fn hash_each_reads_its_list_as_it_goes() {
+    let srv = FakeServer::new();
+    let dir = tempfile::tempdir().unwrap();
+    let c = client(&srv, &dir);
+    let (good, _) = hash_list(&srv);
+    // The list is a stream: its second path is written only after the first
+    // result was read, as a program on the other end of a pipe would do.
+    let (reported, first_result) = std::sync::mpsc::channel::<String>();
+    let mut stage = 0;
+    let first = good[0].0.clone();
+    let second = good[1].0.clone();
+    let paths = std::iter::from_fn(move || {
+        stage += 1;
+        match stage {
+            1 => Some(first.clone()),
+            2 => {
+                let seen = first_result.recv_timeout(std::time::Duration::from_secs(60)).expect("the first result before the second path");
+                assert_eq!(seen, first);
+                Some(second.clone())
+            }
+            _ => None,
+        }
+    });
+    let mut got = Vec::new();
+    let taken = c.hash_each(paths, 4, |r| {
+        let _ = reported.send(r.path.clone());
+        got.push(r);
+    });
+    assert_eq!(taken, 2);
+    assert_eq!(got.iter().map(|r| r.sha256.clone().unwrap()).collect::<Vec<_>>(), [good[0].1.clone(), good[1].1.clone()]);
 }

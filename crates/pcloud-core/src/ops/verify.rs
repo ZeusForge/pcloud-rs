@@ -1,5 +1,6 @@
 //! Manifest verification: compare remote plaintext SHA-256 against expected
-//! values with bounded concurrency (reads only).
+//! values with bounded concurrency (reads only). Also the batch form of
+//! `hash`: the SHA-256 of a list of files in one process.
 
 use super::Client;
 use crate::error::{Error, Result};
@@ -26,6 +27,20 @@ pub struct VerifyResult {
     pub expected: String,
     pub actual: Option<String>,
     pub ok: bool,
+    pub error: Option<String>,
+}
+
+/// The SHA-256 of one remote file, or the reason it could not be computed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct HashResult {
+    pub path: String,
+    /// Lowercase hex SHA-256 of the plaintext.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    /// Size of the plaintext in bytes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
 
@@ -161,5 +176,55 @@ impl Client {
                 })
             })
             .collect()
+    }
+}
+
+impl Client {
+    /// The SHA-256 of the plaintext of the remote file at `path`.
+    pub fn hash_one(&self, path: &str) -> HashResult {
+        let hashed = self.resolve(path).and_then(|e| {
+            if e.is_folder {
+                return Err(Error::Invalid(format!("{path} is a folder")));
+            }
+            Ok((self.hash_file(&e)?, e.size))
+        });
+        match hashed {
+            Ok((sha256, size)) => HashResult { path: path.to_string(), sha256: Some(sha256), size, error: None },
+            Err(e) => HashResult { path: path.to_string(), sha256: None, size: None, error: Some(e.to_string()) },
+        }
+    }
+
+    /// Hash every file named by `paths` with this one client, with at most
+    /// `concurrency` (clamped to 1..=[`MAX_CONCURRENCY`]) files in flight
+    /// over its kept-open connections. Returns how many paths were taken.
+    ///
+    /// `paths` is read as the work proceeds and never ahead of it, so it may
+    /// be a stream that is still being written. Each result is handed to
+    /// `emit` as soon as its file is done: in the order of `paths` with one
+    /// file in flight, in the order of completion otherwise.
+    pub fn hash_each<I, F>(&self, paths: I, concurrency: usize, emit: F) -> usize
+    where
+        I: Iterator<Item = String> + Send,
+        F: FnMut(HashResult) + Send,
+    {
+        let workers = concurrency.clamp(1, MAX_CONCURRENCY);
+        tracing::info!(workers, "hashing a list of files");
+        let source = Mutex::new(paths.fuse());
+        let sink = Mutex::new((emit, 0usize));
+        std::thread::scope(|s| {
+            for _ in 0..workers {
+                s.spawn(|| loop {
+                    // the list is locked only while the next path is taken from it
+                    let next = source.lock().unwrap_or_else(|e| e.into_inner()).next();
+                    let Some(path) = next else { break };
+                    let r = self.hash_one(&path);
+                    tracing::debug!(ok = r.error.is_none(), "hashed");
+                    let mut sink = sink.lock().unwrap_or_else(|e| e.into_inner());
+                    (sink.0)(r);
+                    sink.1 += 1;
+                });
+            }
+        });
+        sink.into_inner().unwrap_or_else(|e| e.into_inner()).1
     }
 }

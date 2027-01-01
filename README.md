@@ -17,6 +17,9 @@ pcloud-rs is intended as a replacement for the legacy C++ console client
 - The Crypto Folder passphrase can be typed at a prompt, kept in the OS
   keyring, sealed with a TPM2 as a systemd credential, or read from a file;
   `pcloud-rs crypto sources` shows what this machine supports.
+- Connections are paced, kept open and retried with backoff, with defaults
+  taken from a full-speed test against pCloud; see
+  [Network behaviour](#network-behaviour).
 - The command-line tool runs on Linux and Windows. The FUSE mount daemon
   `pcloud-rs-fuse` is Linux-only.
 
@@ -27,6 +30,7 @@ pcloud-rs is intended as a replacement for the legacy C++ console client
 
 - [Workspace](#workspace)
 - [Features](#features)
+  - [Network behaviour](#network-behaviour)
 - [Requirements](#requirements)
 - [Build and install](#build-and-install)
   - [Download prebuilt binaries](#download-prebuilt-binaries)
@@ -34,6 +38,7 @@ pcloud-rs is intended as a replacement for the legacy C++ console client
 - [Usage](#usage)
   - [Crypto Folder passphrase](#crypto-folder-passphrase)
 - [Tests](#tests)
+- [Changelog](CHANGELOG.md)
 - [Security notes](#security-notes)
 - [Disclaimer](#disclaimer)
 - [License](#license)
@@ -77,6 +82,7 @@ pCloud's C implementation (see [Tests](#tests)).
 | `ls [PATH] [-l]` | List a folder (default `/`), folders first. `-l` adds the type, `E` for encrypted entries, the size and the modification time (Unix seconds). |
 | `stat PATH` | Show the metadata of a file or folder: id, type, size, encrypted size, encryption, modification time. |
 | `hash PATH` | Print the SHA-256 of a remote file's plaintext, in `sha256sum` format. |
+| `hash --batch LIST [--concurrency N]` | Print the SHA-256 of every file named in `LIST`, one remote path per line (`-` reads the list from stdin), in one process. |
 | `get REMOTE LOCAL [--force]` | Download a file (`-` writes it to stdout). Refuses to overwrite an existing local file without `--force`, and refuses to write into `~/pCloudDrive` or another pCloud FUSE mount. |
 | `crypto status` | Show whether Crypto is set up and subscribed for the account. |
 | `crypto check` | Unlock the Crypto Folder with the passphrase from `--crypto-pass-source`, verify the key pair, lock it again, and show which source was used. |
@@ -105,7 +111,14 @@ Global options, accepted before or after the command:
 | `--crypto-pass-source SOURCE` | Where the Crypto Folder passphrase comes from: `auto` (default), `prompt`, `keyring`, `systemd` or `file`. See [Crypto Folder passphrase](#crypto-folder-passphrase). |
 | `--crypto-pass-file FILE` | Plaintext passphrase file for `--crypto-pass-source file` or `auto` (default `~/.pcloud_crypto_pass`), read only when unlocking. |
 | `--rate-limit N` | Maximum API requests per second (default 20, `0` = unlimited). |
+| `--connect-rate N` | Maximum new connections per second (default 10, `0` = unlimited), counted across all `pcloud-rs` processes that use the same state directory. |
+| `--connect-timeout SECS` | Seconds allowed for connecting, TCP connect plus TLS handshake, before a new connection is tried (default 20, `0` = no limit). |
+| `--read-timeout SECS` | Seconds to wait for data from the server before a connection counts as dead (default 60, `0` = no limit). |
+| `--retries N` | How many times a failed attempt is repeated (default 5, `0` = never). |
 | `--host HOST` | Use this binapi host instead of the saved or default one. |
+
+The last five options before `--host` can also be set with environment
+variables; see [Network behaviour](#network-behaviour).
 
 More detail:
 
@@ -129,6 +142,17 @@ More detail:
   the run stops at the first failure. Running the same plan again skips the
   completed entries; an entry interrupted by a crash is reconciled by checking
   where the item is now.
+- **`hash --batch`.** `LIST` has one absolute remote path per line; blank
+  lines and `#` comments are ignored, and `-` reads the list from stdin. One
+  process hashes all the files over a few kept-open connections, up to
+  `--concurrency` (1 to 4, default 4) at a time, so a file no longer costs a
+  new process and a new connection. Each result is printed as soon as its
+  file is done: a `sha256sum` line on stdout (the output is a manifest that
+  `verify` accepts), or with `--json` one JSON object per line. A file that
+  fails is reported on stderr, or with `--json` as an object with an `error`
+  field, and the exit code is then 8. The list is read as the work proceeds,
+  so another program can write paths to stdin and read the results as they
+  come. With `--concurrency 1` the results are in the order of the list.
 - **`verify`.** The manifest can be `sha256sum` output (`HASH  path` or
   `HASH *path`, including its escaping of unusual names) or tab-separated
   `path<TAB>sha256` or `path<TAB>size<TAB>sha256` lines; blank lines and `#`
@@ -148,10 +172,15 @@ SIGTERM, SIGINT, SIGHUP or SIGQUIT, or is unmounted.
 | `--read-only` | off | Mount read-only. |
 | `--no-crypto` | off | Leave the Crypto Folder locked: no passphrase is looked up, and everything inside the Crypto Folder returns `EACCES`. |
 | `--cache-mb MIB` | `64` | Size of the in-memory read cache; `0` disables the cache and readahead. |
+| `--cache-ttl SECS` | `5` | Seconds that folder listings and attributes are cached (0 to 3600). Can also be set with `PCLOUD_RS_CACHE_TTL`. |
 | `--crypto-pass-source SOURCE` | `auto` | Where the Crypto Folder passphrase comes from, as for `pcloud-rs`. The prompt is shown only at startup, when stdin is a terminal. |
 | `--crypto-pass-file FILE` | `~/.pcloud_crypto_pass` | Plaintext passphrase file for `--crypto-pass-source file` or `auto`. |
 | `--state-dir DIR` | as for `pcloud-rs` | State directory with the saved login. |
 | `--rate-limit N` | `50` | Maximum API requests per second (`0` = unlimited). |
+| `--connect-rate N` | `10` | Maximum new connections per second (`0` = unlimited), shared with every `pcloud-rs` command that uses the same state directory. |
+| `--connect-timeout SECS` | `20` | Seconds allowed for connecting, TCP connect plus TLS handshake (`0` = no limit). |
+| `--read-timeout SECS` | `60` | Seconds to wait for data from the server before a connection counts as dead (`0` = no limit). |
+| `--retries N` | `5` | How many times a failed attempt is repeated (`0` = never). |
 | `--host HOST` | saved host | Override the binapi host. |
 | `-v`, `-vv` | | More logging to stderr. Secrets are never logged. |
 
@@ -166,7 +195,11 @@ How it behaves:
   `pCloud.fs`. Only the user who mounted the drive can access it.
 - **Live view, no local database.** Listings and attributes are cached in
   memory for 5 seconds, so changes made elsewhere show up shortly. File
-  contents are fetched on demand.
+  contents are fetched on demand. Once the cache has expired, every file
+  that is asked about costs one request. A walk over a folder with thousands
+  of entries is therefore much faster with a longer `--cache-ttl`, for
+  example 60. The price is that changes made elsewhere show up that much
+  later, and that the cache uses more memory.
 - **Reads** fetch 512 KiB blocks on demand (Crypto Folder data is
   authenticated before it is returned) and keep them in a bounded in-memory
   LRU cache (`--cache-mb`), with sequential readahead of up to 4 MiB.
@@ -204,6 +237,101 @@ How it behaves:
   committed when the wait ends are lost (and logged as an error), and pCloud
   keeps the last committed version. After a clean unmount, including an
   external `fusermount3 -u`, the exit code is 0.
+
+### Network behaviour
+
+pCloud's API servers refuse connections that arrive too quickly, and now and
+then they accept a connection and never answer it. A full-speed test against
+pCloud on 2026-12-31 (many `pcloud-rs` commands in parallel, each with its own
+connection) showed three ways in which a call can fail before its request is
+even sent:
+
+| What happened | When |
+|---|---|
+| New connections were refused (`Connection refused`). | Above roughly 30 to 50 new connections per second. 4 and 8 commands in parallel (13 to 14 new connections per second) ran clean, 16 (27 per second) had one burst of 9 failures, and 32 (about 55 per second) were refused after about 5 seconds. |
+| A connection was accepted, but its TLS handshake was never answered. | About one call in 3,000, at any load. The first TLS packet was re-sent for 150 seconds without a reply. The next attempt succeeded every time. |
+| The TLS handshake was reset (`Connection reset by peer`). | With about 110 connections open at once. |
+
+Before version 0.3.1 a refused or reset connection failed a call after two
+quick retries (and a change, such as an upload or a move, at once), and an
+unanswered handshake held a call up for 180 seconds. Both programs now handle
+all three, with defaults chosen from that test:
+
+- **Connect timeout.** One connection attempt, TCP connect plus TLS
+  handshake, gets 20 seconds in total. Then it is dropped and a new
+  connection is tried. A healthy connection is up in well under a second, so
+  20 seconds leaves room for a slow line. The name lookup before it is done
+  by the system resolver, which has its own timeouts.
+- **Retries with backoff and jitter.** A connection that is refused, reset or
+  not answered while connecting is tried again up to 5 times. The pauses
+  double (0.5, 1, 2, 4 and 8 seconds) and each one is shortened at random by
+  up to half, so that commands which failed together do not come back
+  together. A read-only request whose connection breaks later is retried in
+  the same way. The first retry of a call is logged as a warning; `-vv` shows
+  the others.
+- **Changes are sent once.** An upload, move or delete is retried only
+  while connecting, when nothing has been sent yet. Once the request may have
+  reached pCloud it is not repeated, because pCloud may have carried it out.
+  One exception is unchanged from earlier versions: a kept-open connection
+  that turns out to be dead before any part of the reply arrived.
+- **A cap on new connections.** At most 10 new connections are opened per
+  second, evenly spaced. That is below the 13 to 14 per second that ran
+  clean in the test, and well under the rate at which pCloud starts to
+  refuse them. The cap is shared by every `pcloud-rs` and `pcloud-rs-fuse`
+  process that uses the same state directory, through the small file
+  `STATE_DIR/connect.slot`, because each command opens its own connection
+  and it is the total that pCloud limits. Commands that have to wait for
+  their turn do so silently (at most a minute; `-vv` shows it). This cap is
+  separate from `--rate-limit`, which limits requests.
+- **Kept-open connections.** Within one process, connections stay open and
+  are reused: the mount keeps up to 8, and `verify` and `batch-mv` handle
+  many files over a few connections. Only a new connection counts against
+  the cap.
+- **Read timeout.** A call gives up on a connection when no data has arrived
+  for 60 seconds (180 before). The limit applies to each wait for data, so a
+  large download that keeps delivering data is never cut off, however long
+  it takes. The reply to a change is given at least 180 seconds whatever the
+  setting, as before: committing a large upload can take a while, and a
+  change that timed out cannot safely be repeated.
+
+Each setting has an option and an environment variable. The option wins, and
+both programs read the same variables:
+
+| Option | Environment variable | Default | Meaning |
+|---|---|---|---|
+| `--connect-timeout SECS` | `PCLOUD_RS_CONNECT_TIMEOUT` | `20` | Seconds allowed for one connection attempt, TCP connect plus TLS handshake. `0` = no limit. |
+| `--read-timeout SECS` | `PCLOUD_RS_READ_TIMEOUT` | `60` | Seconds to wait for data before a connection counts as dead. `0` = no limit. Replies to changes get at least 180. |
+| `--retries N` | `PCLOUD_RS_RETRIES` | `5` | How many times a failed attempt is repeated. `0` = never. |
+| `--connect-rate N` | `PCLOUD_RS_CONNECT_RATE` | `10` | New connections per second, across all processes that share the state directory. `0` = unlimited. |
+| `--rate-limit N` | `PCLOUD_RS_RATE_LIMIT` | `20` for `pcloud-rs`, `50` for `pcloud-rs-fuse` | API requests per second within one process. `0` = unlimited. |
+
+```sh
+pcloud-rs --retries 8 --connect-timeout 10 ls /Photos   # for one command
+export PCLOUD_RS_CONNECT_RATE=5                         # for every command in this shell
+```
+
+For the systemd unit, add a line such as
+`Environment=PCLOUD_RS_RETRIES=8` to its `[Service]` section. A value that is
+not a whole number is a usage error (exit code 2), also when it comes from a
+variable. With `-vv`, both programs log the values in effect in a line that
+starts with `network settings`.
+
+When a call gives up, the message says what failed and how often it was
+tried, for example:
+
+```text
+pcloud-rs: cannot connect to binapi.pcloud.com: Connection refused (os error 111) (gave up after 6 attempts)
+pcloud-rs: TLS handshake with binapi.pcloud.com timed out: not completed within 20 s (gave up after 6 attempts)
+```
+
+If you run many commands in parallel (for example with `xargs -P`), the
+shared cap keeps them under pCloud's limit, so no more than 10 commands per
+second get going. (`--connect-rate 13` gives the speed that ran clean in the
+test.) Each command also costs about 0.13 CPU seconds just to
+start, for the TLS handshake and for unlocking the Crypto Folder. For many
+files it is cheaper to let one process do the work over kept-open
+connections: `verify` checks a whole manifest, `hash --batch` hashes a whole
+list, and `batch-mv` runs a whole plan.
 
 ### Crypto Folder
 
@@ -262,7 +390,7 @@ How it behaves:
 
 - Linux, for both `pcloud-rs` and `pcloud-rs-fuse`. On Windows, only the
   command-line tool `pcloud-rs` is supported; `pcloud-rs-fuse` is Linux-only.
-- Rust 1.88 or newer, for example installed with rustup.
+- Rust 1.89 or newer, for example installed with rustup.
 - A C compiler such as gcc or clang. It serves as the linker and builds
   `ring`, the cryptography backend of rustls. No D-Bus, Secret Service or
   OpenSSL development packages are needed.
@@ -646,6 +774,15 @@ again: completed entries are skipped.
 pcloud-rs verify --base /Photos/2026 /path/to/photos.sha256
 ```
 
+To hash many remote files, give `hash` a list. One process then does all of
+them, and the output is a manifest for `verify`:
+
+```sh
+printf '%s\n' /Photos/2026/a.jpg /Photos/2026/b.jpg > /path/to/list.txt
+pcloud-rs hash --batch /path/to/list.txt > /path/to/remote.sha256
+pcloud-rs --json hash --batch - < /path/to/list.txt    # one JSON object per line
+```
+
 ### Mount with pcloud-rs-fuse
 
 ```sh
@@ -748,6 +885,8 @@ passphrase source the drive is still mounted, with the Crypto Folder locked
 | Device id (random, created on first use) | `STATE_DIR/deviceid` | |
 | API host (learned at login) | `STATE_DIR/apiserver`, otherwise `binapi.pcloud.com` | `--host HOST` |
 | Write spool of the daemon | `STATE_DIR/spool/` (mode 0700) | `--state-dir DIR` |
+| Shared cap on new connections | `STATE_DIR/connect.slot` (mode 0600; holds one timestamp, no account data) | `--connect-rate 0` switches the cap off |
+| Network timeouts, retries and rates | see [Network behaviour](#network-behaviour) | options or `PCLOUD_RS_*` variables |
 | Crypto Folder passphrase source | `auto`: systemd credential, then OS keyring, then passphrase file, then prompt | `--crypto-pass-source SOURCE` |
 | Crypto Folder passphrase file | `$HOME/.pcloud_crypto_pass` (used only if it exists) | `--crypto-pass-file FILE` |
 | OS keyring entry | service `pcloud-rs`, user `crypto-passphrase` | |
@@ -770,7 +909,7 @@ passphrase source the drive is still mounted, with the Crypto Folder locked
 | 5 | Crypto Folder error, for example a wrong passphrase, no usable passphrase source (an unreadable file, no keyring entry, no terminal for the prompt, no systemd credential), an unreachable OS keyring or a failed integrity check |
 | 6 | Refused by a safety rule |
 | 7 | The destination already exists |
-| 8 | Some items failed (`verify` mismatches or errors, `batch-mv` failures) |
+| 8 | Some items failed (`verify` mismatches or errors, `hash --batch` errors, `batch-mv` failures) |
 
 `pcloud-rs-fuse` exits with 0 after a clean unmount, 2 for an unusable mount
 point or an invalid option, 3 if there is no saved login or pCloud rejected it
@@ -793,6 +932,14 @@ scripted prompt and a fake machine for the TPM2 check; the CLI tests that
 reach the keyring code run with a temporary `HOME` and a D-Bus address that
 does not exist, so no test ever reads or writes your real OS keyring or
 passphrase file.
+
+The network behaviour is tested in `crates/pcloud-core/tests/resilience.rs`
+against mock servers on the loopback interface: a port that refuses
+connections, and a TLS server that can stay silent, send its handshake one
+byte at a time, reset or close the connection, or answer normally. The TLS
+server uses a throwaway certificate authority that exists only in that test
+file and is trusted only by the test's own connector. No test connects to
+pCloud.
 
 **Kernel-level FUSE test (opt-in).** `crates/pcloud-fuse/tests/mount.rs`
 mounts the file system, backed by the fake server, on a temporary directory

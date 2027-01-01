@@ -54,6 +54,9 @@ ExecCondition=/bin/sh -c '! /usr/bin/systemctl --user --quiet is-active pcloudcc
 ExecStartPre=-/usr/bin/fusermount3 -uz %h/pCloudDrive
 # Optional: the TPM2-sealed passphrase (see the top of this file).
 #LoadCredentialEncrypted=pcloud_crypto_pass
+# Optional: timeouts, retries and connection rates (README, "Network
+# behaviour"). The defaults suit pCloud; for example, for a poor line:
+#Environment=PCLOUD_RS_RETRIES=8 PCLOUD_RS_CONNECT_TIMEOUT=30
 ExecStart=%h/.local/bin/pcloud-rs-fuse --crypto-pass-source auto %h/pCloudDrive
 ExecStopPost=-/usr/bin/fusermount3 -uz %h/pCloudDrive
 Restart=on-failure
